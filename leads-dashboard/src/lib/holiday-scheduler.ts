@@ -205,6 +205,9 @@ export async function runHolidaySync(): Promise<{ fetched: number; upserted: num
 }
 
 /**
+ * DISABLED — no longer invoked by the scheduler (holidays are calendar-only).
+ * Kept for reference / manual use.
+ *
  * For every synced holiday landing within the coming 7 days (i.e. today, the
  * Sunday sync run, IS "one weekend before" that holiday), creates a
  * `holiday_social_approval` task — assigned as a group to every Centre Head /
@@ -327,11 +330,8 @@ async function runHolidayWeeklyCheck(): Promise<void> {
   } catch (err) {
     console.error('[holiday-scheduler] Holiday sync failed:', err);
   }
-  try {
-    await runHolidayApprovalTasks();
-  } catch (err) {
-    console.error('[holiday-scheduler] Approval task creation failed:', err);
-  }
+  // Holidays are calendar-only: the automatic "social media post needed?"
+  // approval task (runHolidayApprovalTasks) is intentionally NOT run anymore.
 }
 
 /** ms until the next Sunday 00:00:20 local time (if today IS Sunday, schedules
