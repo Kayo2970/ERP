@@ -54,6 +54,9 @@ export interface Member {
   committee?: string; // Legacy fallback
   department?: string;
   program?: string; // e.g. "B.Tech Computer Science Engineering", "MBA"
+  // Display-only campus tag shown in the Directory. Absent = 'GG Campus'.
+  // Independent of role/tier logic (Events Head campus is still derived from role).
+  memberCampus?: 'GG Campus' | 'RTC Campus';
   batch?: string; // e.g. "Class of 2025" for Alumni
   passwordHash?: string; // scrypt hash ("salt:hash"), set via password.ts — never plaintext
   hasPassword?: boolean; // client-side only: server derives this from passwordHash and strips the hash itself before sending member data to the browser

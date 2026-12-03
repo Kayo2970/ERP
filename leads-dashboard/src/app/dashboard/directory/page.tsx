@@ -270,6 +270,7 @@ export default function DirectoryPage() {
   const [departmentSelect, setDepartmentSelect] = useState<string>(STANDARDIZED_DEPARTMENTS[0]);
   const [associatePosition, setAssociatePosition] = useState<AssociatePosition>('Associate');
   const [program, setProgram] = useState('');
+  const [memberCampus, setMemberCampus] = useState<'GG Campus' | 'RTC Campus'>('GG Campus');
   const [batch, setBatch] = useState('');
   
   // Notification Alert State
@@ -302,6 +303,7 @@ export default function DirectoryPage() {
   const [editAssociatePosition, setEditAssociatePosition] = useState<AssociatePosition>('Associate');
   const [editCustomRole, setEditCustomRole] = useState('');
   const [editProgram, setEditProgram] = useState('');
+  const [editMemberCampus, setEditMemberCampus] = useState<'GG Campus' | 'RTC Campus'>('GG Campus');
   const [editBatch, setEditBatch] = useState('');
   const [editPhone, setEditPhone] = useState('');
   const [editTierOverride, setEditTierOverride] = useState<number>(4);
@@ -479,6 +481,7 @@ export default function DirectoryPage() {
         division,
         department: derived.department,
         program: program.trim() || undefined,
+        memberCampus,
         batch: division === 'Alumni' ? batch.trim() : undefined,
         // Powers the restricted "uploader" edit rule for non-admin editors —
         // see permissions.ts's canEditMemberRecordRow.
@@ -505,6 +508,7 @@ export default function DirectoryPage() {
       setDepartmentSelect(STANDARDIZED_DEPARTMENTS[0]);
       setAssociatePosition('Associate');
       setProgram('');
+      setMemberCampus('GG Campus');
       setBatch('');
       setIsModalOpen(false);
 
@@ -552,6 +556,7 @@ export default function DirectoryPage() {
     setEditDivision(div);
     setEditCustomRole(isKayomarzPavri(member) ? (member.role || '') : '');
     setEditProgram(member.program || '');
+    setEditMemberCampus(member.memberCampus === 'RTC Campus' ? 'RTC Campus' : 'GG Campus');
     setEditBatch(member.batch || '');
     setEditPhone(member.phone || '');
     setEditTierOverride(member.tier || 4);
@@ -646,6 +651,7 @@ export default function DirectoryPage() {
       division: editDivision,
       department: derived.department,
       program: editProgram.trim() || undefined,
+      memberCampus: editMemberCampus,
       batch: editDivision === 'Alumni' ? editBatch.trim() : undefined,
       phone: editPhone.trim() || undefined,
       // A restricted (non-admin) editor spends their one-time edit the moment
@@ -1553,6 +1559,9 @@ export default function DirectoryPage() {
                         <div>
                           <span className="flex items-center gap-1.5">
                             {member.name}
+                            <span className={`inline-flex items-center text-[9px] font-semibold px-1.5 py-0.5 rounded-full border ${member.memberCampus === 'RTC Campus' ? 'bg-sky-500/15 text-sky-400 border-sky-500/30' : 'bg-teal-500/15 text-teal-400 border-teal-500/30'}`}>
+                              {member.memberCampus === 'RTC Campus' ? 'RTC' : 'GG'}
+                            </span>
                             {member.status === 'Terminated' && (
                               <span
                                 className="inline-flex items-center text-[9px] font-semibold px-1.5 py-0.5 rounded-full border bg-danger/15 text-danger border-danger/30"
@@ -1945,6 +1954,18 @@ export default function DirectoryPage() {
                   </div>
                 ) : null}
 
+                <div className="space-y-1.5">
+                  <label className="block font-medium text-theme-text-secondary">Campus</label>
+                  <select
+                    value={memberCampus}
+                    onChange={(e) => setMemberCampus(e.target.value as 'GG Campus' | 'RTC Campus')}
+                    className="w-full px-4 py-2.5 bg-theme-background/30 border border-theme-card-border rounded-xl text-theme-text-primary focus:outline-none focus:border-accent"
+                  >
+                    <option value="GG Campus">GG Campus</option>
+                    <option value="RTC Campus">RTC Campus</option>
+                  </select>
+                </div>
+
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-1.5">
                     <label className="block font-medium text-theme-text-secondary">Degree / Program</label>
@@ -2255,6 +2276,18 @@ export default function DirectoryPage() {
                   {preview.department && (
                     <span className="text-[11px] text-theme-text-secondary">Department: {preview.department}</span>
                   )}
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block font-medium text-theme-text-secondary">Campus</label>
+                  <select
+                    value={editMemberCampus}
+                    onChange={(e) => setEditMemberCampus(e.target.value as 'GG Campus' | 'RTC Campus')}
+                    className="w-full px-4 py-2.5 bg-theme-background/30 border border-theme-card-border rounded-xl text-theme-text-primary focus:outline-none focus:border-accent"
+                  >
+                    <option value="GG Campus">GG Campus</option>
+                    <option value="RTC Campus">RTC Campus</option>
+                  </select>
                 </div>
 
                 <div className="space-y-1.5">
