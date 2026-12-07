@@ -5,7 +5,7 @@ import { apiError } from '@/lib/api-error';
 import { gateCertificateAction } from '@/lib/approval-gate';
 import { getAppBaseUrl } from '@/lib/app-url';
 import { EventItem } from '@/lib/local-data';
-import { cleanTypeId, createManualCertificate, getCertificateTypes, sendManualCertificate } from '@/lib/certificate';
+import { cleanTypeId, createManualCertificate, createManualCertificatesBatch, getCertificateTypes, sendManualCertificate } from '@/lib/certificate';
 import { cleanCertEmail } from '@/lib/certificate-layout';
 import { cleanBackgroundChoice } from '@/lib/email-background';
 
@@ -28,6 +28,12 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (!event) return NextResponse.json({ error: 'Event not found' }, { status: 404 });
     const typeId = cleanTypeId(body.typeId);
     const typeName = (await getCertificateTypes(id)).find((t) => t.id === typeId)?.name;
+    if (Array.isArray(body.recipients)) {
+      if (body.recipients.length === 0) return NextResponse.json({ error: 'No recipients provided.' }, { status: 400 });
+      if (body.recipients.length > 500) return NextResponse.json({ error: 'Upload at most 500 recipients at a time.' }, { status: 400 });
+      const records = await createManualCertificatesBatch(event, body.recipients, typeId, typeName);
+      return NextResponse.json({ records, count: records.length });
+    }
     if (body.send && !String(body.email || '').trim()) return NextResponse.json({ error: 'Enter an email address to send the certificate.' }, { status: 400 });
     let record = await createManualCertificate(event, { name: body.name, email: body.email, organisation: body.organisation, category: body.category }, typeId, typeName);
     if (body.send) {
@@ -37,7 +43,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     }
     return NextResponse.json({ record });
   } catch (err: any) {
-    if (/^(Enter|That email)/.test(err?.message || '')) return NextResponse.json({ error: err.message }, { status: 400 });
+    if (/^(Row \d+:|Enter|That email)/.test(err?.message || '')) return NextResponse.json({ error: err.message }, { status: 400 });
     return apiError(err, 'certificates:manual');
   }
 }

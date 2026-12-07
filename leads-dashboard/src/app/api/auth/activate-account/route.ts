@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { readCollection, mutateCollection } from '@/lib/server-db';
+import { readCollection, mutateCollection, appendAuditLogServer } from '@/lib/server-db';
 import { hashPassword } from '@/lib/password';
 import { parseJsonBody } from '@/lib/validation';
 import { apiError } from '@/lib/api-error';
@@ -93,7 +93,7 @@ export async function POST(request: Request) {
 
     await mutateCollection('accountActivations', (current) => (current || []).filter((a: any) => a.memberId !== matched.memberId));
 
-    await mutateCollection('auditLogs', (current) => [
+    await appendAuditLogServer(
       {
         id: `audit-${Date.now()}`,
         action: 'ACCOUNT_ACTIVATED',
@@ -101,8 +101,8 @@ export async function POST(request: Request) {
         details: `${memberName} activated their account and set a password.`,
         timestamp: new Date().toISOString(),
       },
-      ...(current || []),
-    ]);
+      activatedMember
+    );
 
     return NextResponse.json({
       success: true,

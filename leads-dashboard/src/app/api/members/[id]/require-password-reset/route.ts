@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { mutateCollection } from '@/lib/server-db';
+import { mutateCollection, appendAuditLogServer } from '@/lib/server-db';
 import { requireSession, invalidateAllSessionsForMember } from '@/lib/session';
 import { getAccessLevelSettingsServer, isCentreHead } from '@/lib/permissions-server';
 import { apiError } from '@/lib/api-error';
@@ -59,7 +59,7 @@ export async function POST(
       ? `Super User requested password reset for member ${memberName} (${memberEmail}). Direct password setup without OTP enabled on login.`
       : `Super User cleared password reset request for member ${memberName} (${memberEmail}).`;
 
-    await mutateCollection('auditLogs', (current) => [
+    await appendAuditLogServer(
       {
         id: `audit-${Date.now()}`,
         action: 'ADMIN_REQUESTED_PASSWORD_RESET',
@@ -67,8 +67,8 @@ export async function POST(
         details: actionText,
         timestamp: new Date().toISOString(),
       },
-      ...(current || []),
-    ]);
+      actor
+    );
 
     return NextResponse.json({
       success: true,

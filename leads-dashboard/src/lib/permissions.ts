@@ -741,6 +741,27 @@ function resolveApproverName(policy: GroupPolicy): string {
  * one of them doesn't require approval, that non-approval grant wins (the more
  * permissive path is used) — approval is only imposed when EVERY grant path demands it.
  */
+export function resolveApproverOverrideMember(user: SessionUser): Member | null {
+  const self = resolveMember(user);
+  const overrideId = self?.approverOverrideId;
+  if (!self || !overrideId || overrideId === self.id) return null;
+  const target = getMembers().find(m => m.id === overrideId && m.status !== 'Terminated');
+  return target || null;
+}
+
+function applyClientApproverOverride(user: SessionUser, req: ApprovalRequirement): ApprovalRequirement {
+  if (!req.requiresApproval) return req;
+  const override = resolveApproverOverrideMember(user);
+  if (!override) return req;
+  return {
+    ...req,
+    approverType: 'SPECIFIC_MEMBER',
+    approverMemberId: override.id,
+    approverPolicyTagId: undefined,
+    approverName: override.name,
+  };
+}
+
 export function getApprovalRequirement(user: SessionUser, capability: string, builtInGranted: boolean): ApprovalRequirement {
   if (builtInGranted || !user) return { requiresApproval: false };
   const member = resolveMember(user);
@@ -753,14 +774,14 @@ export function getApprovalRequirement(user: SessionUser, capability: string, bu
   if (policies.some(p => !p.requiresApproval)) return { requiresApproval: false };
 
   const policy = policies[0];
-  return {
+  return applyClientApproverOverride(user, {
     requiresApproval: true,
     approverType: policy.approverType || 'CENTER_HEAD',
     approverMemberId: policy.approverMemberId,
     approverPolicyTagId: policy.approverPolicyTagId,
     approverName: resolveApproverName(policy),
     policyName: policy.name,
-  };
+  });
 }
 
 /** Sector Head first-stage approval permission. */
@@ -1033,12 +1054,12 @@ export function canViewEvent(event: EventItem, user: SessionUser): boolean {
 /** Whether `user` acting under `action` (create/edit) needs approval, and from whom. */
 export function getEventApprovalRequirement(user: SessionUser, action: 'CREATE' | 'EDIT' | 'DELETE'): ApprovalRequirement {
   if (isExecutiveRole(user) && !isCentreHead(user) && user?.tier !== 1) {
-    return {
+    return applyClientApproverOverride(user, {
       requiresApproval: true,
       approverType: 'CENTER_HEAD',
       approverName: 'the Centre Head or Advisor',
       policyName: 'Executive Event Sign-off Requirement'
-    };
+    });
   }
   if (action === 'DELETE') {
     // Deletion's built-in (no-approval-needed) grant is narrower than create/edit's —
@@ -1087,12 +1108,12 @@ export function canApprovePendingEvent(event: EventItem, user: SessionUser): boo
  */
 export function getTaskApprovalRequirement(user: SessionUser, action: 'CREATE' | 'EDIT'): ApprovalRequirement {
   if (isExecutiveRole(user) && !isCentreHead(user) && user?.tier !== 1) {
-    return {
+    return applyClientApproverOverride(user, {
       requiresApproval: true,
       approverType: 'CENTER_HEAD',
       approverName: 'the Centre Head, Advisor, or GG Campus Events Head',
       policyName: 'Executive Task Sign-off Requirement'
-    };
+    });
   }
   const trusted = isBaseLeadership(user) || user?.tier === 2.5 || isHeadRole(user);
   if (trusted) return { requiresApproval: false };
@@ -1105,12 +1126,12 @@ export function getTaskApprovalRequirement(user: SessionUser, action: 'CREATE' |
   // if they have it by any means, always route it through approval here.
   const hasAccess = action === 'CREATE' ? canCreateTask(user) : canEditTask(user);
   if (!hasAccess) return { requiresApproval: false };
-  return {
+  return applyClientApproverOverride(user, {
     requiresApproval: true,
     approverType: 'CENTER_HEAD',
     approverName: 'the Centre Head, Advisor, or GG Campus Events Head',
     policyName: 'Task Sign-off Requirement',
-  };
+  });
 }
 
 /** Whether `user` is the resolved approver for a specific pending task (create or edit). */
@@ -1397,6 +1418,9 @@ export function canApprovePendingMember(member: Member, user: SessionUser): bool
   if (!user) return false;
   if (user.tier === 1) return true;
   if (member.approvalStatus !== 'pending_create') return false;
+  if (member.approverType === 'SPECIFIC_MEMBER' && member.approverMemberId) {
+    return resolveMember(user)?.id === member.approverMemberId;
+  }
   return isCentreHead(user);
 }
 
@@ -1555,12 +1579,12 @@ export function getFormApprovalRequirement(user: SessionUser, action: 'CREATE' |
   // and route it through approval whenever they have access by any means.
   const hasAccess = action === 'DELETE' ? canDeleteForms(user) || canCreateForms(user) : canCreateForms(user);
   if (!hasAccess) return { requiresApproval: false };
-  return {
+  return applyClientApproverOverride(user, {
     requiresApproval: true,
     approverType: 'CENTER_HEAD',
     approverName: 'the Centre Head',
     policyName: 'Public Form Sign-off Requirement',
-  };
+  });
 }
 
 /** Whether `user` is the resolved approver for a specific pending form (create, edit, or delete). */

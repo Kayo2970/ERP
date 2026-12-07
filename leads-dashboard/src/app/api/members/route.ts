@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { readCollection, mutateCollection } from '@/lib/server-db';
 import { createActivationTokenAndSendEmail } from '@/lib/account-activation';
 import { requireSession } from '@/lib/session';
-import { getAccessLevelSettingsServer, canAddMember } from '@/lib/permissions-server';
+import { getAccessLevelSettingsServer, canAddMember, isSuperUser } from '@/lib/permissions-server';
 import { parseJsonBody, MemberWriteSchema } from '@/lib/validation';
 import { apiError } from '@/lib/api-error';
 
@@ -34,10 +34,13 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "You don't have permission to add members." }, { status: 403 });
     }
     const member = await parseJsonBody(request, MemberCreateSchema);
-    const newMemberPayload = {
+    const newMemberPayload: any = {
       ...member,
       mustSetupPassword: true,
     };
+    if (!isSuperUser(actor) || !newMemberPayload.approverOverrideId || newMemberPayload.approverOverrideId === newMemberPayload.id) {
+      delete newMemberPayload.approverOverrideId;
+    }
     const updated = await mutateCollection('members', (current) => {
       if ((current || []).some((m: any) => m.email?.toLowerCase() === member.email?.toLowerCase())) {
         throw new Error(`Member with email ${member.email} already exists`);

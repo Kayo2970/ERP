@@ -103,11 +103,17 @@ export interface Member {
   // welcome/activation email is deliberately deferred until approval — see
   // submitMemberCreate/approveMemberCreate below and /api/members's POST.
   approvalStatus?: 'pending_create' | 'approved' | 'rejected';
+  approverType?: 'CENTER_HEAD' | 'SPECIFIC_MEMBER' | 'POLICY_TAG';
+  approverMemberId?: string;
   submittedBy?: string;
   submittedByEmail?: string;
   decidedBy?: string;
   decidedAt?: string;
   rejectionReason?: string;
+  // Super-User-only manual override: when set, any approval this account seeks
+  // routes to this member instead of the default approval panel / Group Policy
+  // approver. Set/cleared only by Tier 1 (Super User).
+  approverOverrideId?: string;
   // Digital Visiting Card (self-service, public share page at /card/[slug]).
   // Prefixed `card*` to avoid colliding with Guest.visitingCard* (a scanned
   // photo of someone else's physical card, unrelated feature).
@@ -2327,11 +2333,14 @@ export function updateMember(id: string, updates: Partial<Member>, actorName: st
     throw new Error('Action blocked: System must always maintain at least one active Super User (or Kayomarz Pavri).');
   }
 
+  const clearApproverOverride = 'approverOverrideId' in finalUpdates && !finalUpdates.approverOverrideId;
   current[idx] = { ...current[idx], ...finalUpdates };
+  if (clearApproverOverride) delete current[idx].approverOverrideId;
   saveMembers(current);
   // Send the full merged member, not just the diff, so a server-side upsert (a
   // client-only sample member that was never POSTed) creates a complete record.
-  serverPatch('/api/members', id, current[idx]);
+  const patchBody = clearApproverOverride ? { ...current[idx], approverOverrideId: '' } : current[idx];
+  serverPatch('/api/members', id, patchBody);
   syncActiveSessionUser(current[idx]);
   logAuditEvent('MEMBER_UPDATED', actorName, `Updated member details for ${current[idx].name}`);
   return current[idx];
@@ -6722,8 +6731,26 @@ export function getAuditLogs(): AuditLogItem[] {
   return [];
 }
 
+function isSuperUserAuditActor(actorEmail?: string): boolean {
+  if (typeof window === 'undefined') return false;
+  for (const key of ['user', 'impersonatorOriginalUser']) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw && JSON.parse(raw)?.tier === 1) return true;
+    } catch {
+      /* ignore malformed localStorage state */
+    }
+  }
+  if (actorEmail) {
+    const emailLower = actorEmail.trim().toLowerCase();
+    if (getMembers().some(m => m.tier === 1 && m.email?.toLowerCase() === emailLower)) return true;
+  }
+  return false;
+}
+
 export function logAuditEvent(action: string, actorName: string, details: string, actorEmail?: string): void {
   if (typeof window === 'undefined') return;
+  if (isSuperUserAuditActor(actorEmail)) return;
   const current = getAuditLogs();
   const now = new Date();
   const timestamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;

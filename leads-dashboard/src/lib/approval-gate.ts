@@ -25,6 +25,53 @@ export interface GateDecision {
 
 const NOT_ALLOWED: GateDecision = { allowed: false, requiresApproval: false };
 
+/**
+ * Resolves a member's Super-User-assigned manual approver override (`approverOverrideId`), if any.
+ * Returns null if unset, if the requester isn't found, or if the target is missing, terminated, or self.
+ */
+export async function resolveMemberApproverOverride(
+  requester: { id?: string; email?: string; name?: string } | null | undefined,
+  membersList?: any[]
+): Promise<{ id: string; name: string; email?: string; role?: string } | null> {
+  if (!requester) return null;
+  const members = membersList || (await readCollection<any>('members'));
+  const emailLower = requester.email ? String(requester.email).toLowerCase() : '';
+  const nameLower = requester.name ? String(requester.name).trim().toLowerCase() : '';
+  const reqMember =
+    (requester.id ? members.find((m: any) => m.id === requester.id) : undefined) ||
+    (emailLower ? members.find((m: any) => m.email && String(m.email).toLowerCase() === emailLower) : undefined) ||
+    (nameLower ? members.find((m: any) => m.name && String(m.name).trim().toLowerCase() === nameLower) : undefined);
+  const overrideId = reqMember?.approverOverrideId;
+  if (!overrideId || overrideId === reqMember.id) return null;
+  const target = members.find((m: any) => m.id === overrideId && m.status !== 'Terminated');
+  if (!target) return null;
+  return { id: target.id, name: target.name, email: target.email, role: target.role };
+}
+
+/** Whether `actor` is the manual approver override assigned to `requester`. */
+export async function isRequesterOverrideApprover(
+  requester: { id?: string; email?: string; name?: string } | null | undefined,
+  actor: ServerUser
+): Promise<boolean> {
+  if (!actor?.id) return false;
+  const override = await resolveMemberApproverOverride(requester);
+  return !!override && override.id === actor.id;
+}
+
+/** Redirects a gate requiring approval to the requester's Super-User-assigned manual override approver, if set. */
+export async function applyApproverOverrideToGate(user: ServerUser, gate: GateDecision): Promise<GateDecision> {
+  if (!gate.allowed || !gate.requiresApproval) return gate;
+  const override = await resolveMemberApproverOverride(user);
+  if (!override) return gate;
+  return {
+    ...gate,
+    approverType: 'SPECIFIC_MEMBER',
+    approverMemberId: override.id,
+    approverPolicyTagId: undefined,
+    approverName: override.name,
+  };
+}
+
 function policyIsActive(p: any, now: string): boolean {
   if (p.enabled === false) return false;
   if (p.expiresAt && p.expiresAt <= now) return false;
@@ -75,7 +122,7 @@ export async function evaluateCapabilityGate(user: ServerUser, capabilities: str
   if (policies.some((p: any) => !p.requiresApproval)) return { allowed: true, requiresApproval: false };
 
   const p = policies[0];
-  return {
+  return applyApproverOverrideToGate(user, {
     allowed: true,
     requiresApproval: true,
     approverType: p.approverType || 'CENTER_HEAD',
@@ -83,7 +130,7 @@ export async function evaluateCapabilityGate(user: ServerUser, capabilities: str
     approverPolicyTagId: p.approverPolicyTagId,
     approverName: await approverNameFor(p),
     policyName: p.name,
-  };
+  });
 }
 
 /** A Group Policy "Module Access → Edit = All" override counts as an unconditional grant (no approval). */
@@ -141,7 +188,7 @@ export async function gateEventAction(user: ServerUser, action: 'CREATE' | 'EDIT
   const settings = await getAccessLevelSettingsServer();
   const { isExecutiveRole, isCentreHead, isCoreCommitteeTier } = await import('./permissions-server');
   if (isExecutiveRole(user) && !isCentreHead(user, settings) && user.tier !== 1) {
-    return { allowed: true, requiresApproval: true, approverType: 'CENTER_HEAD', approverName: 'the Centre Head or Advisor', policyName: 'Executive Event Sign-off Requirement' };
+    return applyApproverOverrideToGate(user, { allowed: true, requiresApproval: true, approverType: 'CENTER_HEAD', approverName: 'the Centre Head or Advisor', policyName: 'Executive Event Sign-off Requirement' });
   }
   const builtIn = isBaseLeadership(user, settings) || user.tier === 2.5 || isCoreCommitteeTier(user, settings) || isHeadRole(user, settings);
   return evaluateCapabilityGate(user, [action === 'CREATE' ? 'EVENTS_CREATE' : 'EVENTS_EDIT'], builtIn);
@@ -261,5 +308,5 @@ export async function gateFormAction(user: ServerUser, action: 'CREATE' | 'EDIT'
   const policy = await evaluateCapabilityGate(user, caps, false);
   if (!builtInAccess && !moduleAll && !policy.allowed) return { allowed: false, requiresApproval: false };
   if (!builtInAccess && !moduleAll && policy.requiresApproval) return policy;
-  return { allowed: true, requiresApproval: true, approverType: 'CENTER_HEAD', approverName: 'the Centre Head', policyName: 'Public Form Sign-off Requirement' };
+  return applyApproverOverrideToGate(user, { allowed: true, requiresApproval: true, approverType: 'CENTER_HEAD', approverName: 'the Centre Head', policyName: 'Public Form Sign-off Requirement' });
 }

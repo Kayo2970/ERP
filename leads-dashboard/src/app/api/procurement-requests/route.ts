@@ -5,6 +5,7 @@ import { requireSession } from '@/lib/session';
 import { apiError } from '@/lib/api-error';
 
 import { canDecideProcurementRequest, getAccessLevelSettingsServer } from '@/lib/permissions-server';
+import { resolveMemberApproverOverride } from '@/lib/approval-gate';
 import { enqueueTaskEmailNotification } from '@/lib/task-email-queue';
 
 function summarizeItems(items: any[]): string {
@@ -143,8 +144,9 @@ export async function POST(request: Request) {
       let approvalEmailSent = false;
       let approvalEmailError: string | undefined;
       try {
-        const panel = await resolveCentreHeadAdvisorPanel();
-        if (panel.length === 0) {
+        const override = await resolveMemberApproverOverride({ id: created.requesterId || actor.id, email: created.requesterEmail || actor.email, name: created.requesterName || actor.name });
+        const panel = override ? [] : await resolveCentreHeadAdvisorPanel();
+        if (!override && panel.length === 0) {
           approvalEmailError = 'No Centre Head or Advisor found in the Directory to send the approval request to.';
         } else {
           await fanOutAutoApproval({

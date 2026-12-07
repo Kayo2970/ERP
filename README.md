@@ -51,7 +51,12 @@ This platform replaces a scattered mix of WhatsApp groups, spreadsheets, and ema
 
 ## 🆕 Recent Updates
 
-Everything that's changed since this README was last updated (2026-10-11). Full detail is in the git history (`git log`); this is the summary.
+Everything that's changed since this README was last updated (2026-12-07). Full detail is in the git history (`git log`); this is the summary.
+
+### 2026-12-07 — Bug Fixes
+- **Bug Fix — Per-Account Manual Approver Override (Super User Privilege)**: Super Users (`Tier 1`) can now assign a manual approver override on each account via **Member Directory → Edit Member**. When set, approval requests and gated actions for that account route to the assigned approver across approvals, gates, and manual approval requests, and that approver is authorized to decide them.
+- **Bug Fix — Certificates Bulk CSV Sample & Upload (`/dashboard/event-passes` → Certificates)**: Added **Import recipients from CSV** in Step 4 (*Link to data*) so coordinators can download a sample CSV (`Name,Email,Organisation,Category`), fill it in, preview validation and duplicate-email checks, and upload recipients in bulk instead of entering names one by one.
+- **Bug Fix — Exclude Super User Actions from Audit Trail**: Super User (`Tier 1`) actions—including quick-switch/impersonation and server-side account/auth operations—are no longer recorded in `auditLogs`.
 
 ### 2026-10-11
 - **Mobile — Event Passes tab bar**: the four tabs (Studio, Issued Passes, Certificates, Gate Turnstile Scanner) no longer wrap into stacked text or get clipped at the screen edge on phones. The bar is a single swipeable row (no visible scrollbar) that keeps the active tab scrolled into view; the page header stacks above it until large screens.

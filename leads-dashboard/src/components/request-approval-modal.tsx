@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { X, UserCheck, Search } from 'lucide-react';
 import { requestApproval, Member, ApprovalRequest } from '@/lib/local-data';
 
@@ -27,20 +27,29 @@ export function RequestApprovalModal({
   currentUser,
   onRequested,
 }: RequestApprovalModalProps) {
+  const currentMember = members.find(m => m.id === currentUser.id);
+  const overrideMember = currentMember?.approverOverrideId && currentMember.approverOverrideId !== currentUser.id
+    ? members.find(m => m.id === currentMember.approverOverrideId && m.status !== 'Terminated')
+    : undefined;
+
   const [search, setSearch] = useState('');
-  const [targetId, setTargetId] = useState('');
+  const [targetId, setTargetId] = useState(overrideMember?.id || '');
   const [message, setMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  useEffect(() => {
+    if (isOpen && overrideMember && !targetId) {
+      setTargetId(overrideMember.id);
+    }
+  }, [isOpen, overrideMember, targetId]);
+
   if (!isOpen) return null;
 
-  // A manual approval request can only be addressed to a Faculty member or a
-  // Super User — never a fellow student/committee member, regardless of
-  // their tier or role. Faculty is a Member.division value; Super User is
-  // identified by tier 1.
+  // A manual approval request can only be addressed to a Faculty member, a
+  // Super User, or the requester's Super-User-assigned manual override approver.
   const candidates = members
     .filter(m => m.id !== currentUser.id && m.status !== 'Terminated')
-    .filter(m => m.division === 'Faculty' || m.tier === 1)
+    .filter(m => m.division === 'Faculty' || m.tier === 1 || m.id === overrideMember?.id)
     .filter(m => !search.trim() || m.name.toLowerCase().includes(search.toLowerCase()) || (m.role || '').toLowerCase().includes(search.toLowerCase()));
 
   const handleClose = () => {
@@ -112,7 +121,11 @@ export function RequestApprovalModal({
                 className="w-full pl-8 pr-3 py-2 text-xs rounded-xl border border-theme-border/40 bg-theme-background/30 text-theme-text-primary focus:outline-none focus:ring-2 focus:ring-accent/40"
               />
             </div>
-            <p className="text-[10px] text-theme-text-secondary mb-2">Only Faculty members and the Super User can be asked for a manual approval.</p>
+            <p className="text-[10px] text-theme-text-secondary mb-2">
+              {overrideMember
+                ? `Manual override active: your approvals are routed to ${overrideMember.name}.`
+                : 'Only Faculty members and the Super User can be asked for a manual approval.'}
+            </p>
             <div className="max-h-44 overflow-y-auto rounded-xl border border-theme-border/30 divide-y divide-theme-border/20">
               {candidates.length === 0 && (
                 <p className="text-xs text-theme-text-secondary p-3 text-center">No Faculty member or Super User found.</p>
@@ -124,7 +137,12 @@ export function RequestApprovalModal({
                   onClick={() => setTargetId(m.id)}
                   className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between transition-colors cursor-pointer ${targetId === m.id ? 'bg-accent/15 text-accent font-semibold' : 'text-theme-text-primary hover:bg-theme-border/20'}`}
                 >
-                  <span>{m.name}</span>
+                  <span className="flex items-center gap-1.5">
+                    <span>{m.name}</span>
+                    {m.id === overrideMember?.id && (
+                      <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-warning/15 text-warning border border-warning/30">Override</span>
+                    )}
+                  </span>
                   <span className="text-[10px] text-theme-text-secondary">{m.role}</span>
                 </button>
               ))}

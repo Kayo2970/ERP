@@ -3,6 +3,7 @@ import { mutateCollection, readCollection } from '@/lib/server-db';
 import { cascadeCloseAutoApprovals, deleteLinkedApprovalRequests, fanOutAutoApproval, resolveCentreHeadAdvisorPanel } from '@/lib/approval-sync';
 import { requireSession, requirePermission, ForbiddenError } from '@/lib/session';
 import { getAccessLevelSettingsServer, canDecideProcurementRequest } from '@/lib/permissions-server';
+import { isRequesterOverrideApprover } from '@/lib/approval-gate';
 import { apiError } from '@/lib/api-error';
 
 function summarizeItems(items: any[]): string {
@@ -25,7 +26,8 @@ export async function PATCH(
     const existing = existingRequests.find((r: any) => r.id === id);
     const isOwner = !!existing && (actor.id === existing.requesterId || (existing.requesterEmail && actor.email === existing.requesterEmail));
     const isDecision = body.status === 'Approved' || body.status === 'Rejected' || body.status === 'Completed';
-    const canDecide = canDecideProcurementRequest(actor, settings);
+    const isOverride = await isRequesterOverrideApprover({ id: existing?.requesterId, email: existing?.requesterEmail, name: existing?.requesterName }, actor);
+    const canDecide = canDecideProcurementRequest(actor, settings) || isOverride;
 
     if (isDecision) {
       requirePermission(canDecide, 'Only the Centre Head or Advisor can decide or complete a procurement request.');

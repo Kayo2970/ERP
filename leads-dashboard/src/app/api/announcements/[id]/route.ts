@@ -4,6 +4,7 @@ import { dispatchAnnouncementEmails } from '@/lib/announcement-email';
 import { cascadeCloseAutoApprovals, deleteLinkedApprovalRequests } from '@/lib/approval-sync';
 import { requireSession, ForbiddenError } from '@/lib/session';
 import { getAccessLevelSettingsServer, canCreateAnnouncement, canApproveAnnouncement, isCentreHead, hasCapabilityServer } from '@/lib/permissions-server';
+import { isRequesterOverrideApprover } from '@/lib/approval-gate';
 import { apiError } from '@/lib/api-error';
 
 export async function PATCH(
@@ -20,7 +21,10 @@ export async function PATCH(
     // gated separately from a plain pre-approval edit by the author.
     const isApprovalAction = updates.status === 'Approved' || updates.status === 'Rejected';
     if (isApprovalAction) {
-      if (!canApproveAnnouncement(actor, settings)) throw new ForbiddenError();
+      const existingAnnouncements = await readCollection<any>('announcements');
+      const existing = existingAnnouncements.find((a: any) => a.id === id);
+      const isOverride = await isRequesterOverrideApprover({ id: existing?.authorId, email: existing?.authorEmail, name: existing?.authorName }, actor);
+      if (!canApproveAnnouncement(actor, settings) && !isOverride) throw new ForbiddenError();
     } else {
       const existingAnnouncements = await readCollection<any>('announcements');
       const existing = existingAnnouncements.find((a: any) => a.id === id);

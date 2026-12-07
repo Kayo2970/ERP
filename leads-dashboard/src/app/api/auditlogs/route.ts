@@ -26,8 +26,11 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    await requireSession(request);
+    const actor = await requireSession(request);
     const item = await request.json();
+    if (actor.tier === 1) {
+      return NextResponse.json({ ...item, skipped: true }, { status: 200 });
+    }
     const updated = await mutateCollection('auditLogs', (current) => {
       const next = [item, ...current];
       return next.slice(0, 1000); // Keep latest 1000 log entries

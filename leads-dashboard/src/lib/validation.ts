@@ -63,6 +63,9 @@ export const MemberWriteSchema = z.object({
   // in members/[id]/route.ts, not here (this schema doesn't know who the
   // actor is).
   cardDesignationOverride: z.string().trim().max(200).optional(),
+  // Super-User-only manual approver override — enforced server-side in
+  // members/[id]/route.ts and members/route.ts.
+  approverOverrideId: z.union([z.literal(''), z.string().trim().min(1).max(128)]).nullable().optional(),
   cardPhone: z.string().trim().max(32).optional(),
   cardSocials: z.object({
     linkedin: z.union([z.literal(''), z.string().trim().max(300).url()]).optional(),

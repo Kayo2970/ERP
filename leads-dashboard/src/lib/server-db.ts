@@ -1130,3 +1130,26 @@ export async function mutateCollection<T = any>(
   if (mutationError) throw mutationError;
   return result;
 }
+
+/**
+ * Appends an audit log entry unless the acting or subject user is a Super User (tier 1).
+ * Super User activity is intentionally omitted from the audit trail.
+ */
+export async function appendAuditLogServer(
+  entry: Record<string, any>,
+  actorOrSubject?: { tier?: number; email?: string; name?: string } | null
+): Promise<boolean> {
+  if (actorOrSubject?.tier === 1) return false;
+  if (actorOrSubject && (actorOrSubject.email || actorOrSubject.name)) {
+    const members = await readCollection<any>('members');
+    const emailLower = actorOrSubject.email ? String(actorOrSubject.email).toLowerCase() : '';
+    const matched = members.find(
+      (m: any) =>
+        (emailLower && m.email?.toLowerCase() === emailLower) ||
+        (!emailLower && actorOrSubject.name && m.name === actorOrSubject.name)
+    );
+    if (matched?.tier === 1) return false;
+  }
+  await mutateCollection('auditLogs', (current) => [entry, ...(current || [])].slice(0, 1000));
+  return true;
+}

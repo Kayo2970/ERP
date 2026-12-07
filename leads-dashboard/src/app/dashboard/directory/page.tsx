@@ -307,6 +307,7 @@ export default function DirectoryPage() {
   const [editBatch, setEditBatch] = useState('');
   const [editPhone, setEditPhone] = useState('');
   const [editTierOverride, setEditTierOverride] = useState<number>(4);
+  const [editApproverOverrideId, setEditApproverOverrideId] = useState<string>('');
 
   useEffect(() => {
     const refreshData = () => {
@@ -496,7 +497,15 @@ export default function DirectoryPage() {
       // getMemberApprovalRequirement.
       const approval = getMemberApprovalRequirement(user);
       const created = approval.requiresApproval
-        ? await submitMemberCreate(newMemberData, user?.name || 'User', user?.email || '')
+        ? await submitMemberCreate(
+            {
+              ...newMemberData,
+              approverType: approval.approverType,
+              approverMemberId: approval.approverMemberId,
+            },
+            user?.name || 'User',
+            user?.email || ''
+          )
         : await addMember(newMemberData);
 
       setName('');
@@ -560,6 +569,7 @@ export default function DirectoryPage() {
     setEditBatch(member.batch || '');
     setEditPhone(member.phone || '');
     setEditTierOverride(member.tier || 4);
+    setEditApproverOverrideId(member.approverOverrideId || '');
 
     const r = member.role || '';
     const d = member.department || '';
@@ -642,6 +652,8 @@ export default function DirectoryPage() {
     const finalRole = (isTargetKayomarz && editCustomRole.trim()) ? editCustomRole.trim() : derived.role;
     const finalTier = isSuperUser ? editTierOverride : derived.tier;
     const tierChanged = isSuperUser && finalTier !== editingMember.tier;
+    const finalApproverOverrideId = isSuperUser ? (editApproverOverrideId || undefined) : editingMember.approverOverrideId;
+    const approverOverrideChanged = isSuperUser && (finalApproverOverrideId || '') !== (editingMember.approverOverrideId || '');
 
     updateMember(editingMember.id, {
       name: editName.trim(),
@@ -654,6 +666,7 @@ export default function DirectoryPage() {
       memberCampus: editMemberCampus,
       batch: editDivision === 'Alumni' ? editBatch.trim() : undefined,
       phone: editPhone.trim() || undefined,
+      ...(isSuperUser ? { approverOverrideId: finalApproverOverrideId } : {}),
       // A restricted (non-admin) editor spends their one-time edit the moment
       // they save — a full admin can keep editing the same record anytime.
       ...(isRestrictedDirectoryEditor(user) ? { selfEditUsedAt: new Date().toISOString() } : {}),
@@ -664,6 +677,18 @@ export default function DirectoryPage() {
         'MEMBER_ACCESS_LEVEL_CHANGED',
         user?.name || 'Admin',
         `Changed ${editName.trim()}'s access tier from ${editingMember.tier} to ${finalTier}`,
+        user?.email
+      );
+    }
+
+    if (approverOverrideChanged) {
+      const targetName = members.find(m => m.id === finalApproverOverrideId)?.name;
+      logAuditEvent(
+        'MEMBER_APPROVER_OVERRIDE_CHANGED',
+        user?.name || 'Admin',
+        targetName
+          ? `Assigned ${targetName} as manual approval override for ${editName.trim()}`
+          : `Cleared manual approval override for ${editName.trim()}`,
         user?.email
       );
     }
@@ -1605,6 +1630,18 @@ export default function DirectoryPage() {
                                 Reset Pending
                               </span>
                             )}
+                            {user?.tier === 1 && member.approverOverrideId && (() => {
+                              const overrideTarget = members.find(m => m.id === member.approverOverrideId && m.status !== 'Terminated');
+                              return overrideTarget ? (
+                                <span
+                                  className="inline-flex items-center gap-1 text-[9px] font-semibold px-1.5 py-0.5 rounded-full border bg-warning/15 text-warning border-warning/30"
+                                  title={`Manual approval override: approvals for ${member.name} route to ${overrideTarget.name}.`}
+                                >
+                                  <UserCheck className="h-2.5 w-2.5" />
+                                  Approver: {overrideTarget.name}
+                                </span>
+                              ) : null;
+                            })()}
                           </span>
                           {member.batch && (
                             <span className="block text-[10px] text-theme-text-secondary font-normal">{member.batch}</span>
@@ -2313,23 +2350,51 @@ export default function DirectoryPage() {
                 </div>
 
                 {user?.tier === 1 && (
-                  <div className="space-y-1.5 p-3 bg-warning/5 border border-warning/20 rounded-xl">
-                    <label className="flex items-center gap-1.5 font-medium text-warning">
-                      <ShieldAlert className="h-3.5 w-3.5" />
-                      Access Tier (Super User Override)
-                    </label>
-                    <select
-                      value={editTierOverride}
-                      onChange={(e) => setEditTierOverride(parseInt(e.target.value, 10))}
-                      className="w-full px-4 py-2.5 bg-theme-background/30 border border-warning/30 rounded-xl text-theme-text-primary focus:outline-none focus:border-warning"
-                    >
-                      {TIER_LABELS.map(({ tier, label }) => (
-                        <option key={tier} value={tier}>Tier {tier} — {label}</option>
-                      ))}
-                    </select>
-                    <p className="text-[11px] text-theme-text-secondary">
-                      Overrides the tier this member's division would normally assign. Takes effect immediately across every module — tasks, events, reimbursement approvals, and any Group Policy targeting by tier.
-                    </p>
+                  <div className="space-y-3 p-3 bg-warning/5 border border-warning/20 rounded-xl">
+                    <div className="space-y-1.5">
+                      <label className="flex items-center gap-1.5 font-medium text-warning">
+                        <ShieldAlert className="h-3.5 w-3.5" />
+                        Access Tier (Super User Override)
+                      </label>
+                      <select
+                        value={editTierOverride}
+                        onChange={(e) => setEditTierOverride(parseInt(e.target.value, 10))}
+                        className="w-full px-4 py-2.5 bg-theme-background/30 border border-warning/30 rounded-xl text-theme-text-primary focus:outline-none focus:border-warning"
+                      >
+                        {TIER_LABELS.map(({ tier, label }) => (
+                          <option key={tier} value={tier}>Tier {tier} — {label}</option>
+                        ))}
+                      </select>
+                      <p className="text-[11px] text-theme-text-secondary">
+                        Overrides the tier this member's division would normally assign. Takes effect immediately across every module — tasks, events, reimbursement approvals, and any Group Policy targeting by tier.
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5 pt-2 border-t border-warning/20">
+                      <label className="flex items-center gap-1.5 font-medium text-warning">
+                        <UserCheck className="h-3.5 w-3.5" />
+                        Approval Routing (Super User Manual Override)
+                      </label>
+                      <select
+                        value={editApproverOverrideId}
+                        onChange={(e) => setEditApproverOverrideId(e.target.value)}
+                        className="w-full px-4 py-2.5 bg-theme-background/30 border border-warning/30 rounded-xl text-theme-text-primary focus:outline-none focus:border-warning"
+                      >
+                        <option value="">Default (Automatic / Role &amp; Group Policy Routing)</option>
+                        {members
+                          .filter(m => m.id !== editingMember.id && m.status !== 'Terminated')
+                          .slice()
+                          .sort((a, b) => a.name.localeCompare(b.name))
+                          .map(m => (
+                            <option key={m.id} value={m.id}>
+                              {m.name} — {m.role} ({m.division})
+                            </option>
+                          ))}
+                      </select>
+                      <p className="text-[11px] text-theme-text-secondary">
+                        Manually assigns who this account goes to when seeking approval across events, tasks, forms, announcements, reports, procurement, proposals, passes/certificates, and manual approval requests.
+                      </p>
+                    </div>
                   </div>
                 )}
 

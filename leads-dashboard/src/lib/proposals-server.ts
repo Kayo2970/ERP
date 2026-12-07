@@ -17,7 +17,9 @@ export function viewProposalAs(
   settings: AccessLevelSettings
 ): ProposalItem | null {
   const isAuthor = proposal.authorId === actor.id;
-  const approver = canApproveProposal(actor, settings);
+  const author = members.find(m => m.id === proposal.authorId);
+  const isOverrideApprover = !!author?.approverOverrideId && author.approverOverrideId === actor.id && !isAuthor;
+  const approver = canApproveProposal(actor, settings) || isOverrideApprover;
   const isRecipient = proposal.status === 'Approved' && proposal.authorId !== actor.id
     && proposalRecipientIds(proposal.recipients, members).has(actor.id);
   const canDecide = approver && (actor.tier === 1 || !isAuthor);

@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { readCollection, mutateCollection } from '@/lib/server-db';
+import { readCollection, mutateCollection, appendAuditLogServer } from '@/lib/server-db';
 import { hashPassword } from '@/lib/password';
 import { invalidateAllSessionsForMember } from '@/lib/session';
 import { recordAuthFailure, recordAuthSuccess } from '@/lib/rate-limit';
@@ -80,7 +80,7 @@ export async function POST(request: Request) {
       details: `Password reset successfully via 5-minute OTP for email ${trimmedEmail}`,
       timestamp: new Date().toISOString(),
     };
-    await mutateCollection('auditLogs', (current) => [auditLog, ...(current || [])]);
+    await appendAuditLogServer(auditLog, { email: trimmedEmail, name: memberName });
 
     // A stolen/still-logged-in session shouldn't survive a password reset.
     if (memberId) await invalidateAllSessionsForMember(memberId);

@@ -4,6 +4,7 @@ import { saveBase64File, deleteStoredFile, deleteStoredFilesForRecord, readStore
 import { cascadeCloseAutoApprovals, deleteLinkedApprovalRequests } from '@/lib/approval-sync';
 import { requireSession, ForbiddenError } from '@/lib/session';
 import { getAccessLevelSettingsServer, canReviewEventReports, canScoreEventReports, hasCapabilityServer } from '@/lib/permissions-server';
+import { isRequesterOverrideApprover } from '@/lib/approval-gate';
 import { apiError } from '@/lib/api-error';
 
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
@@ -46,7 +47,10 @@ export async function PATCH(
       const SCORE_KEYS = new Set(['reportScores', 'reportScore', 'scoredBy', 'scoredAt']);
       if (!canReviewEventReports(actor, settings) && Object.keys(body).some((k) => !SCORE_KEYS.has(k))) throw new ForbiddenError();
     } else if (isApprovalAction) {
-      if (!canReviewEventReports(actor, settings)) throw new ForbiddenError();
+      const existingReports = await readCollection<any>('eventReports');
+      const existing = existingReports.find((r: any) => r.id === id);
+      const isOverride = await isRequesterOverrideApprover({ email: existing?.submittedByEmail, name: existing?.submittedBy }, actor);
+      if (!canReviewEventReports(actor, settings) && !isOverride) throw new ForbiddenError();
     } else {
       const existingReports = await readCollection<any>('eventReports');
       const existing = existingReports.find((r: any) => r.id === id);
