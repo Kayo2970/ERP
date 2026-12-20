@@ -78,6 +78,10 @@ export default function DirectoryPage() {
   const [members, setMembers] = useState<Member[]>([]);
   const [user, setUser] = useState<any>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [campusFilter, setCampusFilter] = useState<'ALL' | 'GG Campus' | 'RTC Campus'>('ALL');
+  const [departmentFilter, setDepartmentFilter] = useState<string>('ALL');
+  const [programFilter, setProgramFilter] = useState<string>('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'PENDING_CREDENTIALS' | 'TERMINATED'>('ALL');
   const [exportEventId, setExportEventId] = useState('');
   const [exportEvents, setExportEvents] = useState<EventItem[]>([]);
   const [selectedDivision, setSelectedDivision] = useState<string>('ALL');
@@ -1115,7 +1119,33 @@ export default function DirectoryPage() {
     return true;
   });
 
-  // Filter members list based on division tab and search query
+  const departmentOptions = Array.from(
+    new Set(visibleMembers.map(m => (m.department || '').trim()).filter(Boolean))
+  ).sort((a, b) => a.localeCompare(b));
+
+  const programOptions = Array.from(
+    new Set(visibleMembers.map(m => (m.program || '').trim()).filter(Boolean))
+  ).sort((a, b) => a.localeCompare(b));
+
+  const hasActiveFilters =
+    searchQuery.trim() !== '' ||
+    selectedDivision !== 'ALL' ||
+    campusFilter !== 'ALL' ||
+    departmentFilter !== 'ALL' ||
+    programFilter !== 'ALL' ||
+    statusFilter !== 'ALL';
+
+  const resetAllFilters = () => {
+    setSearchQuery('');
+    setSelectedDivision('ALL');
+    setCampusFilter('ALL');
+    setDepartmentFilter('ALL');
+    setProgramFilter('ALL');
+    setStatusFilter('ALL');
+    setCurrentPage(1);
+  };
+
+  // Filter members list based on division tab, structured filters, and search query
   const filteredMembers = visibleMembers
     .filter(m => {
       if (selectedDivision === 'TERMINATED') {
@@ -1126,12 +1156,37 @@ export default function DirectoryPage() {
       } else if (selectedDivision !== 'ALL' && m.division !== selectedDivision) {
         return false;
       }
-      const q = searchQuery.toLowerCase();
-      const nameMatch = (m.name || '').toLowerCase().includes(q);
-      const emailMatch = (m.email || '').toLowerCase().includes(q);
-      const roleMatch = (m.role || '').toLowerCase().includes(q);
-      const divMatch = (m.division || '').toLowerCase().includes(q);
-      return nameMatch || emailMatch || roleMatch || divMatch;
+
+      if (campusFilter !== 'ALL' && (m.memberCampus || 'GG Campus') !== campusFilter) {
+        return false;
+      }
+      if (departmentFilter !== 'ALL' && (m.department || '').trim() !== departmentFilter) {
+        return false;
+      }
+      if (programFilter !== 'ALL' && (m.program || '').trim() !== programFilter) {
+        return false;
+      }
+      if (statusFilter === 'ACTIVE') {
+        if (m.status === 'Terminated' || !m.hasPassword || m.mustSetupPassword) return false;
+      } else if (statusFilter === 'PENDING_CREDENTIALS') {
+        if (m.status === 'Terminated' || m.approvalStatus === 'pending_create' || m.approvalStatus === 'rejected') return false;
+        if (!(!m.hasPassword || m.mustSetupPassword)) return false;
+      } else if (statusFilter === 'TERMINATED') {
+        if (m.status !== 'Terminated') return false;
+      }
+
+      const q = searchQuery.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        (m.name || '').toLowerCase().includes(q) ||
+        (m.email || '').toLowerCase().includes(q) ||
+        (m.role || '').toLowerCase().includes(q) ||
+        (m.division || '').toLowerCase().includes(q) ||
+        (m.department || '').toLowerCase().includes(q) ||
+        (m.program || '').toLowerCase().includes(q) ||
+        (m.batch || '').toLowerCase().includes(q) ||
+        (m.memberCampus || 'GG Campus').toLowerCase().includes(q)
+      );
     })
     .sort((a, b) => {
       let aVal = a[sortField] ?? '';
@@ -1542,37 +1597,111 @@ export default function DirectoryPage() {
       </div>
 
       {/* Filter Bar & Search */}
-      <div className="glass-panel rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-center gap-3 flex-1">
-          <Search className="h-4.5 w-4.5 text-theme-text-secondary shrink-0" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => {
-              setSearchQuery(e.target.value);
-              setCurrentPage(1);
-            }}
-            placeholder="Search directory by name, email, designation, or division..."
-            className="w-full bg-transparent border-0 focus:outline-none focus:ring-0 text-xs text-theme-text-primary placeholder-theme-text-secondary"
-          />
+      <div className="glass-panel rounded-2xl p-4 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 flex-1 min-w-0">
+            <Search className="h-4.5 w-4.5 text-theme-text-secondary shrink-0" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setCurrentPage(1);
+              }}
+              placeholder="Search by name, email, role, department, campus, program, or batch..."
+              className="w-full bg-transparent border-0 focus:outline-none focus:ring-0 text-xs text-theme-text-primary placeholder-theme-text-secondary"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => { setSearchQuery(''); setCurrentPage(1); }}
+                className="p-1 text-theme-text-secondary hover:text-theme-text-primary rounded-lg cursor-pointer"
+                title="Clear search"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-3 text-xs text-theme-text-secondary shrink-0">
+            <span>Rows per page:</span>
+            <select
+              value={pageSize}
+              onChange={(e) => {
+                setPageSize(Number(e.target.value));
+                setCurrentPage(1);
+              }}
+              className="px-2 py-1 bg-theme-background/40 border border-theme-border/40 rounded-lg text-xs text-theme-text-primary focus:outline-none"
+            >
+              <option value={10}>10</option>
+              <option value={15}>15</option>
+              <option value={25}>25</option>
+              <option value={50}>50</option>
+            </select>
+            <span className="font-semibold text-theme-text-primary">{filteredMembers.length} members</span>
+          </div>
         </div>
 
-        <div className="flex items-center gap-3 text-xs text-theme-text-secondary">
-          <span>Rows per page:</span>
+        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-theme-border/25 text-xs">
           <select
-            value={pageSize}
-            onChange={(e) => {
-              setPageSize(Number(e.target.value));
-              setCurrentPage(1);
-            }}
-            className="px-2 py-1 bg-theme-background/40 border border-theme-border/40 rounded-lg text-xs text-theme-text-primary focus:outline-none"
+            value={campusFilter}
+            onChange={(e) => { setCampusFilter(e.target.value as 'ALL' | 'GG Campus' | 'RTC Campus'); setCurrentPage(1); }}
+            aria-label="Filter by campus"
+            className="px-3 py-1.5 bg-theme-background/40 border border-theme-border/40 rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent"
           >
-            <option value={10}>10</option>
-            <option value={15}>15</option>
-            <option value={25}>25</option>
-            <option value={50}>50</option>
+            <option value="ALL">All Campuses</option>
+            <option value="GG Campus">GG Campus</option>
+            <option value="RTC Campus">RTC Campus</option>
           </select>
-          <span className="font-semibold text-theme-text-primary">{filteredMembers.length} members</span>
+
+          <select
+            value={departmentFilter}
+            onChange={(e) => { setDepartmentFilter(e.target.value); setCurrentPage(1); }}
+            aria-label="Filter by department"
+            className="px-3 py-1.5 bg-theme-background/40 border border-theme-border/40 rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent max-w-[220px]"
+          >
+            <option value="ALL">All Departments</option>
+            {departmentOptions.map(dept => (
+              <option key={dept} value={dept}>{dept}</option>
+            ))}
+          </select>
+
+          {programOptions.length > 0 && (
+            <select
+              value={programFilter}
+              onChange={(e) => { setProgramFilter(e.target.value); setCurrentPage(1); }}
+              aria-label="Filter by program"
+              className="px-3 py-1.5 bg-theme-background/40 border border-theme-border/40 rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent max-w-[220px]"
+            >
+              <option value="ALL">All Programs</option>
+              {programOptions.map(prog => (
+                <option key={prog} value={prog}>{prog}</option>
+              ))}
+            </select>
+          )}
+
+          <select
+            value={statusFilter}
+            onChange={(e) => { setStatusFilter(e.target.value as 'ALL' | 'ACTIVE' | 'PENDING_CREDENTIALS' | 'TERMINATED'); setCurrentPage(1); }}
+            aria-label="Filter by account status"
+            className="px-3 py-1.5 bg-theme-background/40 border border-theme-border/40 rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent"
+          >
+            <option value="ALL">All Statuses</option>
+            <option value="ACTIVE">Active (Activated)</option>
+            <option value="PENDING_CREDENTIALS">Pending Activation / Reset</option>
+            <option value="TERMINATED">Terminated</option>
+          </select>
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="flex items-center gap-1 px-3 py-1.5 bg-theme-border/30 hover:bg-theme-border/50 text-theme-text-primary rounded-xl text-xs font-semibold transition-all cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+              Clear Filters
+            </button>
+          )}
         </div>
       </div>
 
