@@ -122,6 +122,15 @@ export default function DirectoryPage() {
   type CorePosition = 'President' | 'Vice President' | 'General Secretary' | 'Chief Coordinator' | 'Faculty Ambassador' | 'Department Head';
   type AssociatePosition = 'Associate' | 'Department Associate';
 
+  const normalizeMemberCampus = (raw?: string): 'GG Campus' | 'RTC Campus' | 'Both Campuses' | undefined => {
+    const v = (raw || '').trim().toLowerCase();
+    if (!v) return undefined;
+    if (v.includes('both')) return 'Both Campuses';
+    if (v.includes('rtc')) return 'RTC Campus';
+    if (v.includes('gg')) return 'GG Campus';
+    return undefined;
+  };
+
   const deriveMemberRoleAndDepartment = (
     div: MemberDivision,
     opts: {
@@ -338,7 +347,7 @@ export default function DirectoryPage() {
 
   // Rows skipped during the last CSV import specifically because their email
   // already exists elsewhere (in the roster or earlier in the same file)
-  const [emailConflicts, setEmailConflicts] = useState<{ name: string; email: string; division: string; role: string; department: string; program: string; batch: string }[]>([]);
+  const [emailConflicts, setEmailConflicts] = useState<{ name: string; email: string; division: string; role: string; department: string; campus: string; program: string; batch: string }[]>([]);
 
   const triggerSuccess = (msg: string) => {
     setSuccessMsg(msg);
@@ -478,6 +487,7 @@ export default function DirectoryPage() {
         tier: derived.tier,
         division,
         department: derived.department,
+        ...(division === 'Faculty' && facultyPosition === 'Events Head' ? { campus } : {}),
         program: program.trim() || undefined,
         batch: division === 'Alumni' ? batch.trim() : undefined,
         // Powers the restricted "uploader" edit rule for non-admin editors —
@@ -645,6 +655,7 @@ export default function DirectoryPage() {
       tier: finalTier,
       division: editDivision,
       department: derived.department,
+      campus: (editDivision === 'Faculty' && editFacultyPosition === 'Events Head') ? editCampus : editingMember.campus,
       program: editProgram.trim() || undefined,
       batch: editDivision === 'Alumni' ? editBatch.trim() : undefined,
       phone: editPhone.trim() || undefined,
@@ -668,20 +679,17 @@ export default function DirectoryPage() {
   };
 
   const handleDownloadTemplate = () => {
-    const csvContent = 'Name,Email,Division,Role,Department,Program,Batch\n' +
-      'John Doe,john.doe@msruas.ac.in,Training Associate,Junior Coordinator,Operations and Logistics,B.Tech Computer Science Engineering,\n' +
-      'Jane Smith,jane.smith@msruas.ac.in,Core Committee,Vice President,Executive Council,B.Tech Electronics and Communication,\n' +
-      'Dr. Sharath Kumar,sharath.kumar@msruas.ac.in,Advisory Board,Advisory Member,Faculty Advisory,,\n' +
-      'Dr. Ajay Rao,ajay.rao@msruas.ac.in,Faculty,Assistant Professor,Faculty Advisory,,\n' +
-      'Kayomarz M Pavri,kayo2970@gmail.com,Alumni,Alumni Mentor,Design and Social Media,,Class of 2024';
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', 'leads_organization_roster_template.csv');
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const csvContent =
+      toCsvRow(['Name', 'Email', 'Division', 'Role', 'Department', 'Campus', 'Program', 'Batch']) + '\n' +
+      [
+        ['John Doe', 'john.doe@msruas.ac.in', 'Training Associate', 'Junior Coordinator', 'Operations and Logistics', 'GG Campus', 'B.Tech Computer Science Engineering', ''],
+        ['Jane Smith', 'jane.smith@msruas.ac.in', 'Core Committee', 'Vice President', 'Executive Council', 'GG Campus', 'B.Tech Electronics and Communication', ''],
+        ['Dr. Sharath Kumar', 'sharath.kumar@msruas.ac.in', 'Advisory Board', 'Advisory Member', 'Faculty Advisory', 'Both Campuses', '', ''],
+        ['Dr. Ajay Rao', 'ajay.rao@msruas.ac.in', 'Faculty', 'Events Head', 'Events', 'RTC Campus', '', ''],
+        ['Dr. Meera Nair', 'meera.nair@msruas.ac.in', 'Faculty', 'Assistant Professor', 'Faculty Advisory', 'GG Campus', '', ''],
+        ['Kayomarz M Pavri', 'kayo2970@gmail.com', 'Alumni', 'Alumni Mentor', 'Design and Social Media', '', '', 'Class of 2024'],
+      ].map(toCsvRow).join('\n');
+    downloadCsv('leads_organization_roster_template.csv', csvContent);
   };
 
   const handleUploadClick = () => {
@@ -715,6 +723,7 @@ export default function DirectoryPage() {
         const divisionIndex = headers.indexOf('division');
         const roleIndex = headers.indexOf('role');
         const deptIndex = headers.indexOf('department');
+        const campusIndex = headers.indexOf('campus');
         const programIndex = headers.indexOf('program');
         const batchIndex = headers.indexOf('batch');
 
@@ -731,7 +740,7 @@ export default function DirectoryPage() {
         // row (which is what made importing a large roster slow).
         const seenEmails = new Set(getMembers().map(m => m.email.toLowerCase()));
         const conflicts: typeof emailConflicts = [];
-        const rowsToImport: (Omit<Member, 'id'> & { _csvRow: { division: string; role: string; department: string; program: string; batch: string } })[] = [];
+        const rowsToImport: (Omit<Member, 'id'> & { _csvRow: { division: string; role: string; department: string; campus: string; program: string; batch: string } })[] = [];
 
         for (let i = 1; i < lines.length; i++) {
           const values = parseCsvLine(lines[i]);
@@ -742,13 +751,14 @@ export default function DirectoryPage() {
           const mDivStr = divisionIndex !== -1 ? values[divisionIndex] : '';
           const mRole = roleIndex !== -1 ? values[roleIndex] : '';
           const mDept = deptIndex !== -1 ? values[deptIndex] : '';
+          const mCampusRaw = campusIndex !== -1 ? values[campusIndex] : '';
           const mProgram = programIndex !== -1 ? values[programIndex] : '';
           const mBatch = batchIndex !== -1 ? values[batchIndex] : '';
 
           if (!mName || !mEmail) continue;
 
           if (seenEmails.has(mEmail)) {
-            conflicts.push({ name: mName, email: mEmail, division: mDivStr, role: mRole, department: mDept, program: mProgram, batch: mBatch });
+            conflicts.push({ name: mName, email: mEmail, division: mDivStr, role: mRole, department: mDept, campus: mCampusRaw, program: mProgram, batch: mBatch });
             continue;
           }
           seenEmails.add(mEmail);
@@ -775,18 +785,46 @@ export default function DirectoryPage() {
             mDivision = 'Training Associate';
           }
 
-          const mTier = deriveMemberRoleAndDepartment(mDivision, { customRole: mRole, departmentSelect: mDept }).tier;
+          const mCampus = normalizeMemberCampus(mCampusRaw) || normalizeMemberCampus(mRole);
+
+          let finalRole = mRole || mDivision;
+          let finalDept = mDept || undefined;
+          let mTier: number;
+
+          if (mDivision === 'Faculty') {
+            if (roleLower.includes('events head') || roleLower.includes('head of events') || roleLower.includes('head of event')) {
+              const eventCampus: 'GG Campus' | 'RTC Campus' = mCampus === 'RTC Campus' ? 'RTC Campus' : 'GG Campus';
+              const derived = deriveMemberRoleAndDepartment('Faculty', { facultyPosition: 'Events Head', campus: eventCampus });
+              finalRole = derived.role;
+              finalDept = mDept || derived.department;
+              mTier = derived.tier;
+            } else {
+              let facultyPos = 'Faculty Member';
+              if (roleLower.includes('industrial connects')) facultyPos = 'Industrial Connects';
+              else if (roleLower.includes('finance')) facultyPos = 'Finance Head';
+              else if (roleLower.includes('centre head') || roleLower.includes('center head')) facultyPos = 'Centre Head';
+              else if (roleLower.includes('chief advisor')) facultyPos = 'Chief Advisor';
+              else if (roleLower.includes('advisor')) facultyPos = 'Advisor';
+              const derived = deriveMemberRoleAndDepartment('Faculty', { facultyPosition: facultyPos, departmentSelect: mDept });
+              finalRole = mRole || derived.role;
+              finalDept = mDept || derived.department;
+              mTier = derived.tier;
+            }
+          } else {
+            mTier = deriveMemberRoleAndDepartment(mDivision, { customRole: mRole, departmentSelect: mDept }).tier;
+          }
 
           rowsToImport.push({
             name: mName,
             email: mEmail,
-            role: mRole || mDivision,
+            role: finalRole,
             tier: mTier,
             division: mDivision,
-            department: mDept || undefined,
+            department: finalDept,
+            ...(mCampus ? { campus: mCampus } : {}),
             program: mProgram || undefined,
             batch: mDivision === 'Alumni' ? mBatch : undefined,
-            _csvRow: { division: mDivStr, role: mRole, department: mDept, program: mProgram, batch: mBatch },
+            _csvRow: { division: mDivStr, role: mRole, department: mDept, campus: mCampusRaw, program: mProgram, batch: mBatch },
           });
         }
 
@@ -805,6 +843,7 @@ export default function DirectoryPage() {
               division: row?._csvRow.division || '',
               role: row?._csvRow.role || '',
               department: row?._csvRow.department || '',
+              campus: row?._csvRow.campus || '',
               program: row?._csvRow.program || '',
               batch: row?._csvRow.batch || '',
             });
@@ -829,14 +868,14 @@ export default function DirectoryPage() {
   };
 
   const handleDownloadEmailConflicts = () => {
-    const header = toCsvRow(['Name', 'Email', 'Division', 'Role', 'Department', 'Program', 'Batch', 'Conflict Reason']);
-    const rows = emailConflicts.map(c => toCsvRow([c.name, c.email, c.division, c.role, c.department, c.program, c.batch, 'Email already exists in the roster']));
+    const header = toCsvRow(['Name', 'Email', 'Division', 'Role', 'Department', 'Campus', 'Program', 'Batch', 'Conflict Reason']);
+    const rows = emailConflicts.map(c => toCsvRow([c.name, c.email, c.division, c.role, c.department, c.campus, c.program, c.batch, 'Email already exists in the roster']));
     downloadCsv(`leads_members_email_conflicts_${new Date().toISOString().slice(0, 10)}.csv`, [header, ...rows].join('\n'));
   };
 
   const handleDownloadFullBackup = () => {
-    const header = toCsvRow(['Name', 'Email', 'Division', 'Role', 'Department', 'Program', 'Batch', 'Status', 'Tier']);
-    const rows = members.map(m => toCsvRow([m.name, m.email, m.division, m.role, m.department, m.program, m.batch, m.status || 'Active', m.tier]));
+    const header = toCsvRow(['Name', 'Email', 'Division', 'Role', 'Department', 'Campus', 'Program', 'Batch', 'Status', 'Tier']);
+    const rows = members.map(m => toCsvRow([m.name, m.email, m.division, m.role, m.department, m.campus, m.program, m.batch, m.status || 'Active', m.tier]));
     downloadCsv(`leads_members_backup_${new Date().toISOString().slice(0, 10)}.csv`, [header, ...rows].join('\n'));
     triggerSuccess(`Downloaded a backup of all ${members.length} members.`);
   };
@@ -1122,19 +1161,10 @@ export default function DirectoryPage() {
   const handleBulkExportCSV = () => {
     if (selectedMemberIds.length === 0) return;
     const selectedList = members.filter(m => selectedMemberIds.includes(m.id));
-    const header = 'Name,Email,Division,Role,Batch';
-    const rows = selectedList.map(m => 
-      `"${(m.name || '').replace(/"/g, '""')}","${(m.email || '').replace(/"/g, '""')}","${(m.division || '').replace(/"/g, '""')}","${(m.role || '').replace(/"/g, '""')}","${(m.batch || '').replace(/"/g, '""')}"`
-    );
+    const header = toCsvRow(['Name', 'Email', 'Division', 'Role', 'Department', 'Campus', 'Batch']);
+    const rows = selectedList.map(m => toCsvRow([m.name, m.email, m.division, m.role, m.department, m.campus, m.batch]));
     const csvContent = [header, ...rows].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `leads_members_export_${selectedMemberIds.length}_selected.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    downloadCsv(`leads_members_export_${selectedMemberIds.length}_selected.csv`, csvContent);
     triggerSuccess(`Exported ${selectedMemberIds.length} members to CSV.`);
   };
 

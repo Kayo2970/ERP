@@ -53,6 +53,7 @@ export interface Member {
   division: MemberDivision;
   committee?: string; // Legacy fallback
   department?: string;
+  campus?: 'GG Campus' | 'RTC Campus' | 'Both Campuses';
   program?: string; // e.g. "B.Tech Computer Science Engineering", "MBA"
   batch?: string; // e.g. "Class of 2025" for Alumni
   passwordHash?: string; // scrypt hash ("salt:hash"), set via password.ts — never plaintext

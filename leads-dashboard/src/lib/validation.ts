@@ -46,6 +46,7 @@ export const MemberWriteSchema = z.object({
   division: MemberDivisionEnum.optional(),
   committee: z.string().trim().max(200).optional(),
   department: z.string().trim().max(200).optional(),
+  campus: z.enum(['GG Campus', 'RTC Campus', 'Both Campuses']).optional(),
   program: z.string().trim().max(200).optional(),
   batch: z.string().trim().max(100).optional(),
   bankName: z.string().trim().max(200).optional(),
