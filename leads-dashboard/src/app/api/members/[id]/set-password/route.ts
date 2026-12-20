@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { mutateCollection } from '@/lib/server-db';
+import { mutateCollection, appendAuditLogServer } from '@/lib/server-db';
 import { hashPassword } from '@/lib/password';
 import { requireSession, invalidateAllSessionsForMember } from '@/lib/session';
 import { canSetMemberPassword } from '@/lib/permissions-server';
@@ -60,7 +60,7 @@ export async function POST(
       (current || []).filter((r: any) => r.email?.toLowerCase() !== memberEmail.toLowerCase())
     );
 
-    await mutateCollection('auditLogs', (current) => [
+    await appendAuditLogServer(
       {
         id: `audit-${Date.now()}`,
         action: 'ADMIN_SET_PASSWORD_OVERRIDE',
@@ -68,8 +68,8 @@ export async function POST(
         details: `${actorName} directly set a new password for ${memberName} (${memberEmail}) via Super User override.`,
         timestamp: new Date().toISOString(),
       },
-      ...(current || []),
-    ]);
+      actor
+    );
 
     // Kill any existing session for this account — they'll need to sign in
     // again with the new password.

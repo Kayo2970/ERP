@@ -12,6 +12,7 @@
 // — whichever approver acts first on either surface resolves it everywhere.
 import { readCollection, mutateCollection } from './server-db';
 import { dispatchEmail, wrapInMasterEmailTemplate, findApprovalRecipients } from './email-service';
+import { resolveMemberApproverOverride } from './approval-gate';
 import type { ApprovalRequest } from './local-data';
 
 type AutoApprovalEntityType = 'event' | 'task' | 'design' | 'event-report' | 'announcement' | 'procurement' | 'form' | 'committee' | 'event-pass' | 'proposal';
@@ -173,9 +174,16 @@ export interface FanOutOptions {
  * record doesn't spam duplicate rows/emails.
  */
 export async function fanOutAutoApproval(opts: FanOutOptions): Promise<ApprovalRequest[]> {
-  const panel = opts.customPanel && opts.customPanel.length > 0
-    ? opts.customPanel
-    : await resolveApprovalPanel();
+  const override = await resolveMemberApproverOverride({
+    id: opts.requesterId,
+    email: opts.requesterEmail,
+    name: opts.requesterName,
+  });
+  const panel = override
+    ? [{ id: override.id, name: override.name, email: override.email, label: 'Assigned Approver (Override)' }]
+    : opts.customPanel && opts.customPanel.length > 0
+      ? opts.customPanel
+      : await resolveApprovalPanel();
   if (panel.length === 0) return [];
 
   const now = new Date().toISOString();

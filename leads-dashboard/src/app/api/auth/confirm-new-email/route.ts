@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { readCollection, mutateCollection } from '@/lib/server-db';
+import { readCollection, mutateCollection, appendAuditLogServer } from '@/lib/server-db';
 import { requireSession } from '@/lib/session';
 import { recordAuthFailure, recordAuthSuccess } from '@/lib/rate-limit';
 import { parseJsonBody } from '@/lib/validation';
@@ -68,7 +68,7 @@ export async function POST(request: Request) {
       details: `Login email changed from ${matchedChange.oldEmail} to ${matchedChange.newEmail} after verifying OTPs sent to both the old and new address`,
       timestamp: new Date().toISOString(),
     };
-    await mutateCollection('auditLogs', (current) => [auditLog, ...(current || [])]);
+    await appendAuditLogServer(auditLog, actor);
 
     return NextResponse.json({
       success: true,

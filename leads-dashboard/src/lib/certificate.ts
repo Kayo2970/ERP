@@ -509,19 +509,19 @@ export function recordExtras(rec: CertificateRecord, pass?: EventPassItem) {
   return pass ? passExtras(pass) : { organisation: rec.organisation || '', category: rec.category || '', serial: '' };
 }
 
-/** Creates a certificate on the spot for someone without a pass. */
-export async function createManualCertificate(
+function buildManualCertificateRecord(
   event: EventItem,
   input: { name: string; email?: string; organisation?: string; category?: string },
   typeId?: string | null,
-  typeName?: string
-): Promise<CertificateRecord> {
+  typeName?: string,
+  nowIso = new Date().toISOString()
+): CertificateRecord {
   const name = (input.name || '').trim().replace(/\s+/g, ' ').slice(0, 120);
   if (!name) throw new Error('Enter the name to print on the certificate.');
   const email = (input.email || '').trim();
   if (email && !/^\S+@\S+\.\S+$/.test(email)) throw new Error('That email address is not valid.');
   const type = cleanTypeId(typeId);
-  const rec: CertificateRecord = {
+  return {
     id: `cert-${Date.now()}-${randomBytes(3).toString('hex')}`,
     code: randomBytes(9).toString('base64url').replace(/[-_]/g, 'x').toUpperCase(),
     passId: `manual-${randomBytes(6).toString('hex')}`,
@@ -530,7 +530,7 @@ export async function createManualCertificate(
     attendeeEmail: email,
     eventName: event.title,
     eventDate: eventDateLabel(event),
-    issuedAt: new Date().toISOString(),
+    issuedAt: nowIso,
     status: 'Issued',
     manual: true,
     organisation: (input.organisation || '').trim().slice(0, 120),
@@ -538,8 +538,37 @@ export async function createManualCertificate(
     ...(type !== DEFAULT_TYPE_ID ? { typeId: type } : {}),
     ...(typeName ? { typeName } : {}),
   };
+}
+
+/** Creates a certificate on the spot for someone without a pass. */
+export async function createManualCertificate(
+  event: EventItem,
+  input: { name: string; email?: string; organisation?: string; category?: string },
+  typeId?: string | null,
+  typeName?: string
+): Promise<CertificateRecord> {
+  const rec = buildManualCertificateRecord(event, input, typeId, typeName);
   await mutateCollection<CertificateRecord>('certificates', (cur = []) => [...cur, rec]);
   return rec;
+}
+
+/** Bulk-creates manual certificates for a batch of recipients in one collection write. */
+export async function createManualCertificatesBatch(
+  event: EventItem,
+  inputs: Array<{ name: string; email?: string; organisation?: string; category?: string }>,
+  typeId?: string | null,
+  typeName?: string
+): Promise<CertificateRecord[]> {
+  const nowIso = new Date().toISOString();
+  const records = inputs.map((input, idx) => {
+    try {
+      return buildManualCertificateRecord(event, input, typeId, typeName, nowIso);
+    } catch (err: any) {
+      throw new Error(`Row ${idx + 1}: ${err?.message || 'Invalid recipient.'}`);
+    }
+  });
+  await mutateCollection<CertificateRecord>('certificates', (cur = []) => [...cur, ...records]);
+  return records;
 }
 
 export async function renderCertificatePdf(rec: CertificateRecord, origin: string, pass?: EventPassItem): Promise<Buffer> {

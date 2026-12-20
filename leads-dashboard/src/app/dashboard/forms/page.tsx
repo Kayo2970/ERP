@@ -220,6 +220,8 @@ export default function FormsBuilderPage() {
   const [templateEditName, setTemplateEditName] = useState('');
   const [templateEditFields, setTemplateEditFields] = useState<FormField[]>([]);
   const [templateEditDescription, setTemplateEditDescription] = useState('');
+  const [dragFieldIdx, setDragFieldIdx] = useState<number | null>(null);
+  const [dragOverFieldIdx, setDragOverFieldIdx] = useState<number | null>(null);
 
   // Manage Templates modal — a direct entry point to edit/delete a custom
   // template without first having to start building a new form and select
@@ -429,6 +431,8 @@ export default function FormsBuilderPage() {
     setTemplateEditName(template.name);
     setTemplateEditFields(template.fields.map(f => ({ ...f })));
     setTemplateEditDescription(template.description || '');
+    setDragFieldIdx(null);
+    setDragOverFieldIdx(null);
   };
 
   const handleSaveTemplateEdit = (e: React.FormEvent) => {
@@ -439,6 +443,44 @@ export default function FormsBuilderPage() {
     setEditingTemplateId(null);
     triggerNotification('Template updated.');
   };
+
+  const reorderList = <T,>(list: T[], from: number, to: number): T[] => {
+    if (from === to || from < 0 || to < 0 || from >= list.length || to >= list.length) return list;
+    const next = [...list];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    return next;
+  };
+
+  const getFieldReorderProps = (
+    idx: number,
+    total: number,
+    setList: React.Dispatch<React.SetStateAction<FormField[]>>
+  ) => ({
+    index: idx,
+    onMoveUp: () => setList((prev) => reorderList(prev, idx, idx - 1)),
+    onMoveDown: () => setList((prev) => reorderList(prev, idx, idx + 1)),
+    canMoveUp: idx > 0,
+    canMoveDown: idx < total - 1,
+    onDragStart: () => setDragFieldIdx(idx),
+    onDragOver: (e: React.DragEvent) => {
+      e.preventDefault();
+      if (dragOverFieldIdx !== idx) setDragOverFieldIdx(idx);
+    },
+    onDrop: () => {
+      if (dragFieldIdx !== null) {
+        setList((prev) => reorderList(prev, dragFieldIdx, idx));
+      }
+      setDragFieldIdx(null);
+      setDragOverFieldIdx(null);
+    },
+    onDragEnd: () => {
+      setDragFieldIdx(null);
+      setDragOverFieldIdx(null);
+    },
+    isDragging: dragFieldIdx === idx,
+    isDragOver: dragOverFieldIdx === idx && dragFieldIdx !== idx,
+  });
 
   const addEditTemplateField = () => {
     setTemplateEditFields([...templateEditFields, { id: 'field_' + Date.now(), label: 'New Question / Field', type: 'text', required: false }]);
@@ -1529,6 +1571,7 @@ export default function FormsBuilderPage() {
                       onRemove={() => removeField(idx)}
                       canRemove={fields.length > 1}
                       eventLinked={Boolean(eventId)}
+                      {...getFieldReorderProps(idx, fields.length, setFields)}
                     />
                   ))}
                 </div>
@@ -1740,6 +1783,7 @@ export default function FormsBuilderPage() {
                     canRemove={templateEditFields.length > 1}
                     allowCheckbox
                     eventLinked
+                    {...getFieldReorderProps(idx, templateEditFields.length, setTemplateEditFields)}
                   />
                 ))}
               </div>

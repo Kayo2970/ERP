@@ -231,7 +231,7 @@ export function isEventsHeadGgCampus(user: ServerUser): boolean {
   if (role.includes('finance')) return false;
   if (user.tier === 2.5) return true;
   const committee = ((user as any)?.committee || '').toLowerCase();
-  const campus = ((user as any)?.campus || '').toLowerCase();
+  const campus = ((user as any)?.memberCampus || (user as any)?.campus || '').toLowerCase();
   return (role.includes('events head') && role.includes('gg')) ||
          (role.includes('head of events') && role.includes('gg')) ||
          (role.includes('events') && role.includes('gg campus')) ||
@@ -479,7 +479,7 @@ export function isEventsHeadRtcCampus(user: ServerUser): boolean {
   if (!user) return false;
   const role = ((user as any)?.role || '').toLowerCase();
   const committee = ((user as any)?.committee || '').toLowerCase();
-  const campus = ((user as any)?.campus || '').toLowerCase();
+  const campus = ((user as any)?.memberCampus || (user as any)?.campus || '').toLowerCase();
   return (role.includes('events head') && role.includes('rtc')) ||
          (role.includes('head of events') && role.includes('rtc')) ||
          (role.includes('events') && role.includes('rtc campus')) ||

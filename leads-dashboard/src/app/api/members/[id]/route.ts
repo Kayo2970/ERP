@@ -48,6 +48,17 @@ export async function PATCH(
     if ('cardDesignationOverride' in updates && !isSuperUser(actor)) {
       delete updates.cardDesignationOverride;
     }
+    let clearApproverOverride = false;
+    if ('approverOverrideId' in updates) {
+      if (!isSuperUser(actor)) {
+        delete updates.approverOverrideId;
+      } else if (!updates.approverOverrideId) {
+        clearApproverOverride = true;
+        delete updates.approverOverrideId;
+      } else if (updates.approverOverrideId === id) {
+        return NextResponse.json({ error: 'A member cannot be assigned as their own approval override.' }, { status: 400 });
+      }
+    }
 
     const isSelf = actor.id === id;
     const settings = await getAccessLevelSettingsServer();
@@ -144,6 +155,13 @@ export async function PATCH(
         );
       }
       const merged = { ...next[idx], ...updates };
+      if (clearApproverOverride) delete merged.approverOverrideId;
+      if (updates.approverOverrideId) {
+        const target = next.find((m: any) => m.id === updates.approverOverrideId && m.status !== 'Terminated');
+        if (!target) {
+          throw new Error('Selected approval override member was not found or is terminated.');
+        }
+      }
 
       // First time the card is enabled, mint a stable public slug — done here
       // (inside the mutator) so it can see the full collection and dedupe

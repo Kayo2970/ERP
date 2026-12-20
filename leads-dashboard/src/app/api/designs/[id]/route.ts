@@ -4,6 +4,7 @@ import { deleteStoredFile, deleteStoredFilesForRecord, saveBase64File, readStore
 import { cascadeCloseAutoApprovals, deleteLinkedApprovalRequests, fanOutAutoApproval } from '@/lib/approval-sync';
 import { requireSession, ForbiddenError } from '@/lib/session';
 import { getAccessLevelSettingsServer, canReviewDesignProofread, canViewAllDesigns, hasCap } from '@/lib/permissions-server';
+import { isRequesterOverrideApprover } from '@/lib/approval-gate';
 import { apiError } from '@/lib/api-error';
 
 /**
@@ -47,8 +48,9 @@ export async function PATCH(
       || incomingReviewStatus === 'Proofread Approved' || incomingReviewStatus === 'Changes Requested';
     if (isReviewAction) {
       const isStyleAction = incomingStyleStatus === 'Style Approved' || incomingStyleStatus === 'Style Rejected';
+      const isOverride = await isRequesterOverrideApprover({ id: existing?.designerId, email: existing?.designerEmail, name: existing?.designerName }, actor);
       // A Group Policy DESIGN_STYLE_APPROVE grant lets someone approve/reject on the Style Review step
-      if (!canReviewDesignProofread(actor, settings, existing) && !(isStyleAction && hasCap(actor, 'DESIGN_STYLE_APPROVE'))) throw new ForbiddenError();
+      if (!canReviewDesignProofread(actor, settings, existing) && !isOverride && !(isStyleAction && hasCap(actor, 'DESIGN_STYLE_APPROVE'))) throw new ForbiddenError();
     } else if (!isOwner && !canViewAllDesigns(actor, settings)) {
       throw new ForbiddenError();
     }

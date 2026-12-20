@@ -3,7 +3,6 @@ import assert from 'node:assert';
 function normalizeMemberCampus(raw) {
   const v = (raw || '').trim().toLowerCase();
   if (!v) return undefined;
-  if (v.includes('both')) return 'Both Campuses';
   if (v.includes('rtc')) return 'RTC Campus';
   if (v.includes('gg')) return 'GG Campus';
   return undefined;
@@ -34,7 +33,6 @@ console.log('Testing CSV campus normalization and privilege derivation...');
 
 assert.strictEqual(normalizeMemberCampus('GG Campus'), 'GG Campus');
 assert.strictEqual(normalizeMemberCampus('rtc'), 'RTC Campus');
-assert.strictEqual(normalizeMemberCampus('Both Campuses'), 'Both Campuses');
 assert.strictEqual(normalizeMemberCampus(''), undefined);
 
 const ggHead = resolveFacultyCsvMember('Events Head', '', 'GG Campus');

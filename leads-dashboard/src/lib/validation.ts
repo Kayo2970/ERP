@@ -46,7 +46,7 @@ export const MemberWriteSchema = z.object({
   division: MemberDivisionEnum.optional(),
   committee: z.string().trim().max(200).optional(),
   department: z.string().trim().max(200).optional(),
-  campus: z.enum(['GG Campus', 'RTC Campus', 'Both Campuses']).optional(),
+  memberCampus: z.enum(['GG Campus', 'RTC Campus']).optional(),
   program: z.string().trim().max(200).optional(),
   batch: z.string().trim().max(100).optional(),
   bankName: z.string().trim().max(200).optional(),
@@ -64,6 +64,9 @@ export const MemberWriteSchema = z.object({
   // in members/[id]/route.ts, not here (this schema doesn't know who the
   // actor is).
   cardDesignationOverride: z.string().trim().max(200).optional(),
+  // Super-User-only manual approver override — enforced server-side in
+  // members/[id]/route.ts and members/route.ts.
+  approverOverrideId: z.union([z.literal(''), z.string().trim().min(1).max(128)]).nullable().optional(),
   cardPhone: z.string().trim().max(32).optional(),
   cardSocials: z.object({
     linkedin: z.union([z.literal(''), z.string().trim().max(300).url()]).optional(),

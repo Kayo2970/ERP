@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { z } from 'zod';
-import { readCollection, mutateCollection } from '@/lib/server-db';
+import { readCollection, mutateCollection, appendAuditLogServer } from '@/lib/server-db';
 import { encryptData, decryptData, isEncryptedPayload } from '@/lib/encryption';
 import { hashPassword } from '@/lib/password';
 import { parseJsonBody } from '@/lib/validation';
@@ -128,8 +128,8 @@ export async function POST(request: Request) {
     // Save superuser as the one and only account
     await mutateCollection('members', () => [superUser]);
 
-    // Record audit log
-    await mutateCollection('auditLogs', (logs) => [
+    // Record audit log (skipped automatically for Super User)
+    await appendAuditLogServer(
       {
         id: `audit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         action: 'SUPER_USER_INITIALIZED',
@@ -138,8 +138,8 @@ export async function POST(request: Request) {
         targetEmail: superUser.email,
         timestamp: new Date().toISOString(),
       },
-      ...logs,
-    ]);
+      superUser
+    );
 
     // Strip passwordHash before returning
     const { passwordHash: _, ...safeUser } = superUser;

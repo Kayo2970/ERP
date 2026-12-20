@@ -122,10 +122,9 @@ export default function DirectoryPage() {
   type CorePosition = 'President' | 'Vice President' | 'General Secretary' | 'Chief Coordinator' | 'Faculty Ambassador' | 'Department Head';
   type AssociatePosition = 'Associate' | 'Department Associate';
 
-  const normalizeMemberCampus = (raw?: string): 'GG Campus' | 'RTC Campus' | 'Both Campuses' | undefined => {
+  const normalizeMemberCampus = (raw?: string): 'GG Campus' | 'RTC Campus' | undefined => {
     const v = (raw || '').trim().toLowerCase();
     if (!v) return undefined;
-    if (v.includes('both')) return 'Both Campuses';
     if (v.includes('rtc')) return 'RTC Campus';
     if (v.includes('gg')) return 'GG Campus';
     return undefined;
@@ -279,6 +278,7 @@ export default function DirectoryPage() {
   const [departmentSelect, setDepartmentSelect] = useState<string>(STANDARDIZED_DEPARTMENTS[0]);
   const [associatePosition, setAssociatePosition] = useState<AssociatePosition>('Associate');
   const [program, setProgram] = useState('');
+  const [memberCampus, setMemberCampus] = useState<'GG Campus' | 'RTC Campus'>('GG Campus');
   const [batch, setBatch] = useState('');
   
   // Notification Alert State
@@ -311,9 +311,11 @@ export default function DirectoryPage() {
   const [editAssociatePosition, setEditAssociatePosition] = useState<AssociatePosition>('Associate');
   const [editCustomRole, setEditCustomRole] = useState('');
   const [editProgram, setEditProgram] = useState('');
+  const [editMemberCampus, setEditMemberCampus] = useState<'GG Campus' | 'RTC Campus'>('GG Campus');
   const [editBatch, setEditBatch] = useState('');
   const [editPhone, setEditPhone] = useState('');
   const [editTierOverride, setEditTierOverride] = useState<number>(4);
+  const [editApproverOverrideId, setEditApproverOverrideId] = useState<string>('');
 
   useEffect(() => {
     const refreshData = () => {
@@ -487,8 +489,8 @@ export default function DirectoryPage() {
         tier: derived.tier,
         division,
         department: derived.department,
-        ...(division === 'Faculty' && facultyPosition === 'Events Head' ? { campus } : {}),
         program: program.trim() || undefined,
+        memberCampus,
         batch: division === 'Alumni' ? batch.trim() : undefined,
         // Powers the restricted "uploader" edit rule for non-admin editors —
         // see permissions.ts's canEditMemberRecordRow.
@@ -503,7 +505,15 @@ export default function DirectoryPage() {
       // getMemberApprovalRequirement.
       const approval = getMemberApprovalRequirement(user);
       const created = approval.requiresApproval
-        ? await submitMemberCreate(newMemberData, user?.name || 'User', user?.email || '')
+        ? await submitMemberCreate(
+            {
+              ...newMemberData,
+              approverType: approval.approverType,
+              approverMemberId: approval.approverMemberId,
+            },
+            user?.name || 'User',
+            user?.email || ''
+          )
         : await addMember(newMemberData);
 
       setName('');
@@ -515,6 +525,7 @@ export default function DirectoryPage() {
       setDepartmentSelect(STANDARDIZED_DEPARTMENTS[0]);
       setAssociatePosition('Associate');
       setProgram('');
+      setMemberCampus('GG Campus');
       setBatch('');
       setIsModalOpen(false);
 
@@ -562,9 +573,11 @@ export default function DirectoryPage() {
     setEditDivision(div);
     setEditCustomRole(isKayomarzPavri(member) ? (member.role || '') : '');
     setEditProgram(member.program || '');
+    setEditMemberCampus(member.memberCampus === 'RTC Campus' ? 'RTC Campus' : 'GG Campus');
     setEditBatch(member.batch || '');
     setEditPhone(member.phone || '');
     setEditTierOverride(member.tier || 4);
+    setEditApproverOverrideId(member.approverOverrideId || '');
 
     const r = member.role || '';
     const d = member.department || '';
@@ -647,6 +660,8 @@ export default function DirectoryPage() {
     const finalRole = (isTargetKayomarz && editCustomRole.trim()) ? editCustomRole.trim() : derived.role;
     const finalTier = isSuperUser ? editTierOverride : derived.tier;
     const tierChanged = isSuperUser && finalTier !== editingMember.tier;
+    const finalApproverOverrideId = isSuperUser ? (editApproverOverrideId || undefined) : editingMember.approverOverrideId;
+    const approverOverrideChanged = isSuperUser && (finalApproverOverrideId || '') !== (editingMember.approverOverrideId || '');
 
     updateMember(editingMember.id, {
       name: editName.trim(),
@@ -655,10 +670,11 @@ export default function DirectoryPage() {
       tier: finalTier,
       division: editDivision,
       department: derived.department,
-      campus: (editDivision === 'Faculty' && editFacultyPosition === 'Events Head') ? editCampus : editingMember.campus,
       program: editProgram.trim() || undefined,
+      memberCampus: editMemberCampus,
       batch: editDivision === 'Alumni' ? editBatch.trim() : undefined,
       phone: editPhone.trim() || undefined,
+      ...(isSuperUser ? { approverOverrideId: finalApproverOverrideId } : {}),
       // A restricted (non-admin) editor spends their one-time edit the moment
       // they save — a full admin can keep editing the same record anytime.
       ...(isRestrictedDirectoryEditor(user) ? { selfEditUsedAt: new Date().toISOString() } : {}),
@@ -669,6 +685,18 @@ export default function DirectoryPage() {
         'MEMBER_ACCESS_LEVEL_CHANGED',
         user?.name || 'Admin',
         `Changed ${editName.trim()}'s access tier from ${editingMember.tier} to ${finalTier}`,
+        user?.email
+      );
+    }
+
+    if (approverOverrideChanged) {
+      const targetName = members.find(m => m.id === finalApproverOverrideId)?.name;
+      logAuditEvent(
+        'MEMBER_APPROVER_OVERRIDE_CHANGED',
+        user?.name || 'Admin',
+        targetName
+          ? `Assigned ${targetName} as manual approval override for ${editName.trim()}`
+          : `Cleared manual approval override for ${editName.trim()}`,
         user?.email
       );
     }
@@ -684,7 +712,7 @@ export default function DirectoryPage() {
       [
         ['John Doe', 'john.doe@msruas.ac.in', 'Training Associate', 'Junior Coordinator', 'Operations and Logistics', 'GG Campus', 'B.Tech Computer Science Engineering', ''],
         ['Jane Smith', 'jane.smith@msruas.ac.in', 'Core Committee', 'Vice President', 'Executive Council', 'GG Campus', 'B.Tech Electronics and Communication', ''],
-        ['Dr. Sharath Kumar', 'sharath.kumar@msruas.ac.in', 'Advisory Board', 'Advisory Member', 'Faculty Advisory', 'Both Campuses', '', ''],
+        ['Dr. Sharath Kumar', 'sharath.kumar@msruas.ac.in', 'Advisory Board', 'Advisory Member', 'Faculty Advisory', 'GG Campus', '', ''],
         ['Dr. Ajay Rao', 'ajay.rao@msruas.ac.in', 'Faculty', 'Events Head', 'Events', 'RTC Campus', '', ''],
         ['Dr. Meera Nair', 'meera.nair@msruas.ac.in', 'Faculty', 'Assistant Professor', 'Faculty Advisory', 'GG Campus', '', ''],
         ['Kayomarz M Pavri', 'kayo2970@gmail.com', 'Alumni', 'Alumni Mentor', 'Design and Social Media', '', '', 'Class of 2024'],
@@ -821,7 +849,7 @@ export default function DirectoryPage() {
             tier: mTier,
             division: mDivision,
             department: finalDept,
-            ...(mCampus ? { campus: mCampus } : {}),
+            ...(mCampus ? { memberCampus: mCampus } : {}),
             program: mProgram || undefined,
             batch: mDivision === 'Alumni' ? mBatch : undefined,
             _csvRow: { division: mDivStr, role: mRole, department: mDept, campus: mCampusRaw, program: mProgram, batch: mBatch },
@@ -875,7 +903,7 @@ export default function DirectoryPage() {
 
   const handleDownloadFullBackup = () => {
     const header = toCsvRow(['Name', 'Email', 'Division', 'Role', 'Department', 'Campus', 'Program', 'Batch', 'Status', 'Tier']);
-    const rows = members.map(m => toCsvRow([m.name, m.email, m.division, m.role, m.department, m.campus, m.program, m.batch, m.status || 'Active', m.tier]));
+    const rows = members.map(m => toCsvRow([m.name, m.email, m.division, m.role, m.department, m.memberCampus || 'GG Campus', m.program, m.batch, m.status || 'Active', m.tier]));
     downloadCsv(`leads_members_backup_${new Date().toISOString().slice(0, 10)}.csv`, [header, ...rows].join('\n'));
     triggerSuccess(`Downloaded a backup of all ${members.length} members.`);
   };
@@ -1162,7 +1190,7 @@ export default function DirectoryPage() {
     if (selectedMemberIds.length === 0) return;
     const selectedList = members.filter(m => selectedMemberIds.includes(m.id));
     const header = toCsvRow(['Name', 'Email', 'Division', 'Role', 'Department', 'Campus', 'Batch']);
-    const rows = selectedList.map(m => toCsvRow([m.name, m.email, m.division, m.role, m.department, m.campus, m.batch]));
+    const rows = selectedList.map(m => toCsvRow([m.name, m.email, m.division, m.role, m.department, m.memberCampus || 'GG Campus', m.batch]));
     const csvContent = [header, ...rows].join('\n');
     downloadCsv(`leads_members_export_${selectedMemberIds.length}_selected.csv`, csvContent);
     triggerSuccess(`Exported ${selectedMemberIds.length} members to CSV.`);
@@ -1583,6 +1611,9 @@ export default function DirectoryPage() {
                         <div>
                           <span className="flex items-center gap-1.5">
                             {member.name}
+                            <span className={`inline-flex items-center text-[9px] font-semibold px-1.5 py-0.5 rounded-full border ${member.memberCampus === 'RTC Campus' ? 'bg-sky-500/15 text-sky-400 border-sky-500/30' : 'bg-teal-500/15 text-teal-400 border-teal-500/30'}`}>
+                              {member.memberCampus === 'RTC Campus' ? 'RTC' : 'GG'}
+                            </span>
                             {member.status === 'Terminated' && (
                               <span
                                 className="inline-flex items-center text-[9px] font-semibold px-1.5 py-0.5 rounded-full border bg-danger/15 text-danger border-danger/30"
@@ -1626,6 +1657,18 @@ export default function DirectoryPage() {
                                 Reset Pending
                               </span>
                             )}
+                            {user?.tier === 1 && member.approverOverrideId && (() => {
+                              const overrideTarget = members.find(m => m.id === member.approverOverrideId && m.status !== 'Terminated');
+                              return overrideTarget ? (
+                                <span
+                                  className="inline-flex items-center gap-1 text-[9px] font-semibold px-1.5 py-0.5 rounded-full border bg-warning/15 text-warning border-warning/30"
+                                  title={`Manual approval override: approvals for ${member.name} route to ${overrideTarget.name}.`}
+                                >
+                                  <UserCheck className="h-2.5 w-2.5" />
+                                  Approver: {overrideTarget.name}
+                                </span>
+                              ) : null;
+                            })()}
                           </span>
                           {member.batch && (
                             <span className="block text-[10px] text-theme-text-secondary font-normal">{member.batch}</span>
@@ -1975,6 +2018,18 @@ export default function DirectoryPage() {
                   </div>
                 ) : null}
 
+                <div className="space-y-1.5">
+                  <label className="block font-medium text-theme-text-secondary">Campus</label>
+                  <select
+                    value={memberCampus}
+                    onChange={(e) => setMemberCampus(e.target.value as 'GG Campus' | 'RTC Campus')}
+                    className="w-full px-4 py-2.5 bg-theme-background/30 border border-theme-card-border rounded-xl text-theme-text-primary focus:outline-none focus:border-accent"
+                  >
+                    <option value="GG Campus">GG Campus</option>
+                    <option value="RTC Campus">RTC Campus</option>
+                  </select>
+                </div>
+
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-1.5">
                     <label className="block font-medium text-theme-text-secondary">Degree / Program</label>
@@ -2288,6 +2343,18 @@ export default function DirectoryPage() {
                 </div>
 
                 <div className="space-y-1.5">
+                  <label className="block font-medium text-theme-text-secondary">Campus</label>
+                  <select
+                    value={editMemberCampus}
+                    onChange={(e) => setEditMemberCampus(e.target.value as 'GG Campus' | 'RTC Campus')}
+                    className="w-full px-4 py-2.5 bg-theme-background/30 border border-theme-card-border rounded-xl text-theme-text-primary focus:outline-none focus:border-accent"
+                  >
+                    <option value="GG Campus">GG Campus</option>
+                    <option value="RTC Campus">RTC Campus</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
                   <label className="block font-medium text-theme-text-secondary">Program (Optional)</label>
                   <input
                     type="text"
@@ -2310,23 +2377,51 @@ export default function DirectoryPage() {
                 </div>
 
                 {user?.tier === 1 && (
-                  <div className="space-y-1.5 p-3 bg-warning/5 border border-warning/20 rounded-xl">
-                    <label className="flex items-center gap-1.5 font-medium text-warning">
-                      <ShieldAlert className="h-3.5 w-3.5" />
-                      Access Tier (Super User Override)
-                    </label>
-                    <select
-                      value={editTierOverride}
-                      onChange={(e) => setEditTierOverride(parseInt(e.target.value, 10))}
-                      className="w-full px-4 py-2.5 bg-theme-background/30 border border-warning/30 rounded-xl text-theme-text-primary focus:outline-none focus:border-warning"
-                    >
-                      {TIER_LABELS.map(({ tier, label }) => (
-                        <option key={tier} value={tier}>Tier {tier} — {label}</option>
-                      ))}
-                    </select>
-                    <p className="text-[11px] text-theme-text-secondary">
-                      Overrides the tier this member's division would normally assign. Takes effect immediately across every module — tasks, events, reimbursement approvals, and any Group Policy targeting by tier.
-                    </p>
+                  <div className="space-y-3 p-3 bg-warning/5 border border-warning/20 rounded-xl">
+                    <div className="space-y-1.5">
+                      <label className="flex items-center gap-1.5 font-medium text-warning">
+                        <ShieldAlert className="h-3.5 w-3.5" />
+                        Access Tier (Super User Override)
+                      </label>
+                      <select
+                        value={editTierOverride}
+                        onChange={(e) => setEditTierOverride(parseInt(e.target.value, 10))}
+                        className="w-full px-4 py-2.5 bg-theme-background/30 border border-warning/30 rounded-xl text-theme-text-primary focus:outline-none focus:border-warning"
+                      >
+                        {TIER_LABELS.map(({ tier, label }) => (
+                          <option key={tier} value={tier}>Tier {tier} — {label}</option>
+                        ))}
+                      </select>
+                      <p className="text-[11px] text-theme-text-secondary">
+                        Overrides the tier this member's division would normally assign. Takes effect immediately across every module — tasks, events, reimbursement approvals, and any Group Policy targeting by tier.
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5 pt-2 border-t border-warning/20">
+                      <label className="flex items-center gap-1.5 font-medium text-warning">
+                        <UserCheck className="h-3.5 w-3.5" />
+                        Approval Routing (Super User Manual Override)
+                      </label>
+                      <select
+                        value={editApproverOverrideId}
+                        onChange={(e) => setEditApproverOverrideId(e.target.value)}
+                        className="w-full px-4 py-2.5 bg-theme-background/30 border border-warning/30 rounded-xl text-theme-text-primary focus:outline-none focus:border-warning"
+                      >
+                        <option value="">Default (Automatic / Role &amp; Group Policy Routing)</option>
+                        {members
+                          .filter(m => m.id !== editingMember.id && m.status !== 'Terminated')
+                          .slice()
+                          .sort((a, b) => a.name.localeCompare(b.name))
+                          .map(m => (
+                            <option key={m.id} value={m.id}>
+                              {m.name} — {m.role} ({m.division})
+                            </option>
+                          ))}
+                      </select>
+                      <p className="text-[11px] text-theme-text-secondary">
+                        Manually assigns who this account goes to when seeking approval across events, tasks, forms, announcements, reports, procurement, proposals, passes/certificates, and manual approval requests.
+                      </p>
+                    </div>
                   </div>
                 )}
 

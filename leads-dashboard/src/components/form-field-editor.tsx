@@ -1,17 +1,28 @@
 'use client';
 
-import React from 'react';
-import { Trash2 } from 'lucide-react';
+import React, { useState } from 'react';
+import { ArrowDown, ArrowUp, GripVertical, Trash2 } from 'lucide-react';
 import { FormField } from '@/lib/local-data';
 
 interface Props {
   field: FormField;
+  index?: number;
   onChange: (key: keyof FormField, value: any) => void;
   onRemove: () => void;
   canRemove: boolean;
   allowCheckbox?: boolean;
   /** Whether the form/template being edited is linked to an event (enables "from the event" defaults). */
   eventLinked?: boolean;
+  onMoveUp?: () => void;
+  onMoveDown?: () => void;
+  canMoveUp?: boolean;
+  canMoveDown?: boolean;
+  onDragStart?: () => void;
+  onDragOver?: (e: React.DragEvent) => void;
+  onDrop?: () => void;
+  onDragEnd?: () => void;
+  isDragging?: boolean;
+  isDragOver?: boolean;
 }
 
 const input = 'w-full px-3 py-1.5 bg-theme-background/40 border border-theme-border/30 rounded-lg text-theme-text-primary text-xs';
@@ -20,7 +31,27 @@ const input = 'w-full px-3 py-1.5 bg-theme-background/40 border border-theme-bor
  * One question row in the form builder / template editor: label, type, required, choices, and an optional
  * default value (typed, picked, or taken from the linked event's name / date / venue).
  */
-export function FormFieldEditor({ field, onChange, onRemove, canRemove, allowCheckbox, eventLinked }: Props) {
+export function FormFieldEditor({
+  field,
+  index,
+  onChange,
+  onRemove,
+  canRemove,
+  allowCheckbox,
+  eventLinked,
+  onMoveUp,
+  onMoveDown,
+  canMoveUp,
+  canMoveDown,
+  onDragStart,
+  onDragOver,
+  onDrop,
+  onDragEnd,
+  isDragging,
+  isDragOver,
+}: Props) {
+  const [dragReady, setDragReady] = useState(false);
+  const canReorder = Boolean(onMoveUp || onMoveDown || onDragStart);
   const hasDefault = field.defaultValue !== undefined || field.defaultSource !== undefined;
   const textLike = field.type === 'text' || field.type === 'email' || field.type === 'textarea' || field.type === 'number';
   const eventCapable = field.type === 'text' || field.type === 'textarea';
@@ -39,8 +70,50 @@ export function FormFieldEditor({ field, onChange, onRemove, canRemove, allowChe
   };
 
   return (
-    <div className="p-3 bg-theme-border/10 border border-theme-border/20 rounded-xl space-y-2">
-      <div className="flex items-center gap-3 flex-wrap sm:flex-nowrap">
+    <div
+      draggable={Boolean(onDragStart) && dragReady}
+      onDragStart={(e) => {
+        if (!onDragStart) return;
+        e.dataTransfer.effectAllowed = 'move';
+        onDragStart();
+      }}
+      onDragOver={onDragOver}
+      onDrop={(e) => {
+        if (!onDrop) return;
+        e.preventDefault();
+        onDrop();
+      }}
+      onDragEnd={() => {
+        setDragReady(false);
+        onDragEnd?.();
+      }}
+      className={`p-3 bg-theme-border/10 border rounded-xl space-y-2 transition-all ${
+        isDragOver
+          ? 'border-accent ring-1 ring-accent/40 bg-accent/5'
+          : 'border-theme-border/20'
+      } ${isDragging ? 'opacity-50' : ''}`}
+    >
+      <div className="flex items-center gap-2 sm:gap-3 flex-wrap sm:flex-nowrap">
+        {canReorder && (
+          <div className="flex items-center gap-1 shrink-0">
+            {onDragStart && (
+              <span
+                onMouseDown={() => setDragReady(true)}
+                onMouseUp={() => setDragReady(false)}
+                className="p-1 rounded text-theme-text-secondary/70 hover:text-theme-text-primary cursor-grab active:cursor-grabbing"
+                title="Drag to reorder question"
+                aria-label="Drag to reorder question"
+              >
+                <GripVertical className="h-3.5 w-3.5" />
+              </span>
+            )}
+            {typeof index === 'number' && (
+              <span className="text-[10px] font-bold text-theme-text-secondary/70 min-w-[1.25rem] text-center">
+                {index + 1}.
+              </span>
+            )}
+          </div>
+        )}
         <div className="flex-1 min-w-[160px] space-y-1">
           <input type="text" required value={field.label} onChange={(e) => onChange('label', e.target.value)} placeholder="Question Label" className={input} />
         </div>
@@ -60,6 +133,30 @@ export function FormFieldEditor({ field, onChange, onRemove, canRemove, allowChe
           <input type="checkbox" checked={field.required} onChange={(e) => onChange('required', e.target.checked)} className="accent-accent" />
           Required
         </label>
+        {canReorder && (
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={onMoveUp}
+              disabled={!canMoveUp}
+              className="p-1 hover:bg-theme-border/30 rounded-lg text-theme-text-secondary hover:text-theme-text-primary transition-all cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+              title="Move Question Up"
+              aria-label="Move Question Up"
+            >
+              <ArrowUp className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onMoveDown}
+              disabled={!canMoveDown}
+              className="p-1 hover:bg-theme-border/30 rounded-lg text-theme-text-secondary hover:text-theme-text-primary transition-all cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+              title="Move Question Down"
+              aria-label="Move Question Down"
+            >
+              <ArrowDown className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
         <button type="button" onClick={onRemove} disabled={!canRemove} className="p-1.5 hover:bg-danger/10 rounded-lg text-danger transition-all cursor-pointer disabled:opacity-30 shrink-0" title="Remove Question">
           <Trash2 className="h-3.5 w-3.5" />
         </button>

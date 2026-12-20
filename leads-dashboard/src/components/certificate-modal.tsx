@@ -1,9 +1,10 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Users, Plus, UserPlus, Pencil, Award, X, Send, RefreshCw, CheckCircle2, AlertCircle, CheckSquare, Square, ImagePlus, Trash2, ChevronDown, ChevronRight, Download, CalendarClock, Check, Mail } from 'lucide-react';
+import { Users, Plus, UserPlus, Pencil, Award, X, Send, RefreshCw, CheckCircle2, AlertCircle, CheckSquare, Square, ImagePlus, Trash2, ChevronDown, ChevronRight, Download, Upload, FileSpreadsheet, CalendarClock, Check, Mail } from 'lucide-react';
 import { EventItem, Member, TaskItem, authHeaders, formatEventDateRange, getMembers, getTasks } from '@/lib/local-data';
 import { beginTask } from '@/lib/background-tasks';
+import { buildCertificateSampleCsv, downloadCsv, parseCertificateRecipientsCsv, type CertificateCsvRow } from '@/lib/csv';
 import { EmailHtmlPreview } from '@/components/email-html-preview';
 import { EmailBackgroundPicker, DEFAULT_BACKGROUND_PICK, backgroundChoiceFor, type EmailBackgroundPick } from '@/components/email-background-picker';
 import { defaultSelection, isSelectable, keepSelection, scheduledMap, selectOnlyVisible, toggleVisible, visibleSelectionState } from '@/lib/certificate-selection';
@@ -118,6 +119,10 @@ export function CertificateModal({ isOpen, onClose, events, initialEventId, canE
   const [loading, setLoading] = useState(true);
   const [manual, setManual] = useState({ name: '', email: '', organisation: '', category: '' });
   const [manualOpen, setManualOpen] = useState(false);
+  const [csvOpen, setCsvOpen] = useState(false);
+  const [csvRows, setCsvRows] = useState<CertificateCsvRow[]>([]);
+  const [csvError, setCsvError] = useState('');
+  const [csvSkipDuplicates, setCsvSkipDuplicates] = useState(true);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerSearch, setPickerSearch] = useState('');
   const [pickerDivision, setPickerDivision] = useState('ALL');
@@ -506,6 +511,59 @@ export function CertificateModal({ isOpen, onClose, events, initialEventId, canE
       await load(true);
     } catch (e: any) {
       setMsg({ kind: 'err', text: e.message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const downloadSampleCsv = () => {
+    const evSlug = (events.find((e) => e.id === eventId)?.title || 'event').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+    downloadCsv(`certificates_sample_${evSlug || 'event'}.csv`, buildCertificateSampleCsv());
+  };
+
+  const handleCsvUpload = (file: File | undefined) => {
+    if (!file) return;
+    setCsvError('');
+    setMsg(null);
+    const reader = new FileReader();
+    reader.onerror = () => setCsvError('Could not read that CSV file.');
+    reader.onload = () => {
+      const parsed = parseCertificateRecipientsCsv(String(reader.result || ''), existingEmails);
+      if (parsed.headerError) {
+        setCsvRows([]);
+        setCsvError(parsed.headerError);
+        return;
+      }
+      setCsvRows(parsed.rows);
+    };
+    reader.readAsText(file);
+  };
+
+  const csvImportableRows = csvRows.filter((r) => !r.error && (!csvSkipDuplicates || !r.duplicate));
+
+  const importCsvRecipients = async () => {
+    if (csvImportableRows.length === 0) return;
+    setBusy(true);
+    setMsg(null);
+    setCsvError('');
+    try {
+      if (saveState === 'dirty') await saveDesign();
+      const res = await fetch(`/api/events/${eventId}/certificates/manual`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          typeId,
+          recipients: csvImportableRows.map((r) => ({ name: r.name, email: r.email, organisation: r.organisation, category: r.category })),
+        }),
+      });
+      const data = await readJson(res, 'importing the CSV recipients');
+      if (!res.ok) throw new Error(data.error || 'Could not import recipients from CSV.');
+      setMsg({ kind: 'ok', text: `Added ${data.count ?? csvImportableRows.length} recipient${csvImportableRows.length === 1 ? '' : 's'} from CSV — tick them and preview, send, or schedule.` });
+      setCsvRows([]);
+      setCsvOpen(false);
+      await load(true);
+    } catch (e: any) {
+      setCsvError(e.message || 'Could not import recipients from CSV.');
     } finally {
       setBusy(false);
     }
@@ -1042,6 +1100,79 @@ export function CertificateModal({ isOpen, onClose, events, initialEventId, canE
                         </div>
                       </div>
                     ))}
+                  </div>
+
+                  <div className="rounded-xl border border-slate-200 dark:border-white/10">
+                    <button type="button" onClick={() => setCsvOpen((o) => !o)} className="w-full flex items-center gap-2 px-3 py-2.5 text-left cursor-pointer">
+                      <FileSpreadsheet className="h-4 w-4 text-accent" />
+                      <span className="flex-1 font-extrabold text-slate-900 dark:text-white">Import recipients from CSV</span>
+                      {csvOpen ? <ChevronDown className="h-4 w-4 text-slate-400" /> : <ChevronRight className="h-4 w-4 text-slate-400" />}
+                    </button>
+                    {csvOpen && (
+                      <div className="px-3 pb-3 space-y-2.5">
+                        <p className="text-[10px] text-slate-500">Download the sample CSV, fill in the names (Email, Organisation, and Category are optional — Email is required only to email certificates), and upload it back here.</p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button type="button" onClick={downloadSampleCsv} className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-white/10 text-slate-700 dark:text-white font-bold flex items-center gap-1.5 cursor-pointer">
+                            <Download className="h-3.5 w-3.5" /> Download sample CSV
+                          </button>
+                          <label className={`px-3 py-2 rounded-xl bg-accent/15 text-accent border border-accent/30 font-bold flex items-center gap-1.5 ${busy || !canSend ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
+                            <Upload className="h-3.5 w-3.5" /> Upload CSV
+                            <input
+                              type="file"
+                              accept=".csv,text/csv"
+                              className="hidden"
+                              disabled={busy || !canSend}
+                              onChange={(e) => { handleCsvUpload(e.target.files?.[0]); e.target.value = ''; }}
+                            />
+                          </label>
+                          {csvRows.length > 0 && (
+                            <button type="button" disabled={busy} onClick={() => { setCsvRows([]); setCsvError(''); }} className="px-3 py-2 rounded-xl border border-slate-300 dark:border-white/15 text-slate-500 font-bold cursor-pointer disabled:opacity-50">
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                        {csvError && <p className="text-[11px] text-rose-400 font-semibold">{csvError}</p>}
+                        {csvRows.length > 0 && (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-bold">
+                              <span className="text-slate-600 dark:text-slate-300">
+                                {csvImportableRows.length} ready to add · {csvRows.filter((r) => r.duplicate).length} duplicate email{csvRows.filter((r) => r.duplicate).length === 1 ? '' : 's'} · {csvRows.filter((r) => r.error).length} invalid
+                              </span>
+                              <label className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300 cursor-pointer">
+                                <input type="checkbox" checked={csvSkipDuplicates} onChange={(e) => setCsvSkipDuplicates(e.target.checked)} />
+                                Skip duplicate emails
+                              </label>
+                            </div>
+                            <div className="border border-slate-200 dark:border-white/10 rounded-xl divide-y divide-slate-100 dark:divide-white/5 max-h-48 overflow-y-auto">
+                              {csvRows.map((r) => (
+                                <div key={r.rowNumber} className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]">
+                                  <div className="min-w-0">
+                                    <span className="font-bold text-slate-900 dark:text-white block truncate">{r.name || `(Row ${r.rowNumber})`}</span>
+                                    <span className="text-[10px] text-slate-400 block truncate">{[r.email || 'no email', r.organisation, r.category].filter(Boolean).join(' · ')}</span>
+                                  </div>
+                                  {r.error ? (
+                                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-400 shrink-0">{r.error}</span>
+                                  ) : r.duplicate ? (
+                                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500 shrink-0">{csvSkipDuplicates ? 'Skipped (duplicate)' : 'Duplicate email'}</span>
+                                  ) : (
+                                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 shrink-0">Ready</span>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={busy || !canSend || csvImportableRows.length === 0}
+                              onClick={importCsvRecipients}
+                              className="px-3 py-2 rounded-xl bg-accent text-white font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <Upload className="h-3.5 w-3.5" /> Add {csvImportableRows.length} recipient{csvImportableRows.length === 1 ? '' : 's'}
+                            </button>
+                          </div>
+                        )}
+                        {!canSend && <p className="text-[10px] text-amber-500">You need the Send Certificates permission to create certificates.</p>}
+                      </div>
+                    )}
                   </div>
 
                   <div className="rounded-xl border border-slate-200 dark:border-white/10">

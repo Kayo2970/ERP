@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { readCollection, mutateCollection } from '@/lib/server-db';
+import { readCollection, mutateCollection, appendAuditLogServer } from '@/lib/server-db';
 import { hashPassword } from '@/lib/password';
 import { createSession, invalidateAllSessionsForMember } from '@/lib/session';
 import { parseJsonBody } from '@/lib/validation';
@@ -59,7 +59,7 @@ export async function POST(request: Request) {
     );
 
     // Audit Log Entry
-    await mutateCollection('auditLogs', (current) => [
+    await appendAuditLogServer(
       {
         id: `audit-${Date.now()}`,
         action: 'ADMIN_OVERRIDE_PASSWORD_RESET',
@@ -69,8 +69,8 @@ export async function POST(request: Request) {
         details: `${updatedUserRecord.name} (${trimmedEmail}) successfully set a new password via Super User admin override (no OTP required).`,
         timestamp: new Date().toISOString(),
       },
-      ...(current || []),
-    ]);
+      updatedUserRecord
+    );
 
     // Strip passwordHash before returning session user object
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
