@@ -51,6 +51,7 @@ import {
   updateMember,
   deleteMember,
   bulkUpdateMembers,
+  bulkUpdateMembersIndividually,
   bulkDeleteMembers,
   bulkAddMembers,
   logAuditEvent,
@@ -350,6 +351,9 @@ export default function DirectoryPage() {
   // Rows skipped during the last CSV import specifically because their email
   // already exists elsewhere (in the roster or earlier in the same file)
   const [emailConflicts, setEmailConflicts] = useState<{ name: string; email: string; division: string; role: string; department: string; campus: string; program: string; batch: string }[]>([]);
+  const [pendingConflictUpdates, setPendingConflictUpdates] = useState<{ existingMember: Member; incoming: Omit<Member, 'id'>; selected: boolean }[]>([]);
+  const [isConflictModalOpen, setIsConflictModalOpen] = useState(false);
+  const [isApplyingConflictUpdates, setIsApplyingConflictUpdates] = useState(false);
 
   const triggerSuccess = (msg: string) => {
     setSuccessMsg(msg);
@@ -760,37 +764,16 @@ export default function DirectoryPage() {
           return;
         }
 
-        // Track emails seen so far (existing roster + rows already parsed this
-        // pass) so both cross-roster AND within-file duplicates are caught before
-        // anything is sent to the server. All valid rows are collected first and
-        // sent as ONE bulk request (bulkAddMembers) — one round trip and one
-        // members.json rewrite for the whole file, instead of one of each per
-        // row (which is what made importing a large roster slow).
-        const seenEmails = new Set(getMembers().map(m => m.email.toLowerCase()));
-        const conflicts: typeof emailConflicts = [];
-        const rowsToImport: (Omit<Member, 'id'> & { _csvRow: { division: string; role: string; department: string; campus: string; program: string; batch: string } })[] = [];
-
-        for (let i = 1; i < lines.length; i++) {
-          const values = parseCsvLine(lines[i]);
-          if (values.length < 2) continue;
-
-          const mName = values[nameIndex];
-          const mEmail = values[emailIndex]?.toLowerCase();
-          const mDivStr = divisionIndex !== -1 ? values[divisionIndex] : '';
-          const mRole = roleIndex !== -1 ? values[roleIndex] : '';
-          const mDept = deptIndex !== -1 ? values[deptIndex] : '';
-          const mCampusRaw = campusIndex !== -1 ? values[campusIndex] : '';
-          const mProgram = programIndex !== -1 ? values[programIndex] : '';
-          const mBatch = batchIndex !== -1 ? values[batchIndex] : '';
-
-          if (!mName || !mEmail) continue;
-
-          if (seenEmails.has(mEmail)) {
-            conflicts.push({ name: mName, email: mEmail, division: mDivStr, role: mRole, department: mDept, campus: mCampusRaw, program: mProgram, batch: mBatch });
-            continue;
-          }
-          seenEmails.add(mEmail);
-
+        const parseCsvMemberRow = (
+          mName: string,
+          mEmail: string,
+          mDivStr: string,
+          mRole: string,
+          mDept: string,
+          mCampusRaw: string,
+          mProgram: string,
+          mBatch: string
+        ): Omit<Member, 'id'> => {
           let mDivision: MemberDivision = 'Training Associate';
           const divLower = mDivStr.toLowerCase();
           const roleLower = mRole.toLowerCase();
@@ -842,7 +825,7 @@ export default function DirectoryPage() {
             mTier = deriveMemberRoleAndDepartment(mDivision, { customRole: mRole, departmentSelect: mDept }).tier;
           }
 
-          rowsToImport.push({
+          return {
             name: mName,
             email: mEmail,
             role: finalRole,
@@ -852,6 +835,50 @@ export default function DirectoryPage() {
             ...(mCampus ? { memberCampus: mCampus } : {}),
             program: mProgram || undefined,
             batch: mDivision === 'Alumni' ? mBatch : undefined,
+          };
+        };
+
+        // Track existing roster members by email AND within-file duplicates so
+        // new rows are bulk-created in one request while existing-email matches
+        // prompt the user to confirm updating or skipping them.
+        const existingByEmail = new Map(getMembers().map(m => [m.email.toLowerCase(), m]));
+        const seenEmailsInCsv = new Set<string>();
+        const conflicts: typeof emailConflicts = [];
+        const rosterConflicts: { existingMember: Member; incoming: Omit<Member, 'id'>; selected: boolean }[] = [];
+        const rowsToImport: (Omit<Member, 'id'> & { _csvRow: { division: string; role: string; department: string; campus: string; program: string; batch: string } })[] = [];
+
+        for (let i = 1; i < lines.length; i++) {
+          const values = parseCsvLine(lines[i]);
+          if (values.length < 2) continue;
+
+          const mName = values[nameIndex];
+          const mEmail = values[emailIndex]?.toLowerCase();
+          const mDivStr = divisionIndex !== -1 ? values[divisionIndex] : '';
+          const mRole = roleIndex !== -1 ? values[roleIndex] : '';
+          const mDept = deptIndex !== -1 ? values[deptIndex] : '';
+          const mCampusRaw = campusIndex !== -1 ? values[campusIndex] : '';
+          const mProgram = programIndex !== -1 ? values[programIndex] : '';
+          const mBatch = batchIndex !== -1 ? values[batchIndex] : '';
+
+          if (!mName || !mEmail) continue;
+
+          if (seenEmailsInCsv.has(mEmail)) {
+            conflicts.push({ name: mName, email: mEmail, division: mDivStr, role: mRole, department: mDept, campus: mCampusRaw, program: mProgram, batch: mBatch });
+            continue;
+          }
+          seenEmailsInCsv.add(mEmail);
+
+          const parsedMember = parseCsvMemberRow(mName, mEmail, mDivStr, mRole, mDept, mCampusRaw, mProgram, mBatch);
+          const existingMember = existingByEmail.get(mEmail);
+
+          if (existingMember) {
+            conflicts.push({ name: mName, email: mEmail, division: mDivStr, role: mRole, department: mDept, campus: mCampusRaw, program: mProgram, batch: mBatch });
+            rosterConflicts.push({ existingMember, incoming: parsedMember, selected: true });
+            continue;
+          }
+
+          rowsToImport.push({
+            ...parsedMember,
             _csvRow: { division: mDivStr, role: mRole, department: mDept, campus: mCampusRaw, program: mProgram, batch: mBatch },
           });
         }
@@ -879,12 +906,18 @@ export default function DirectoryPage() {
         }
 
         setEmailConflicts(conflicts);
+        setPendingConflictUpdates(rosterConflicts);
+        if (rosterConflicts.length > 0) {
+          setIsConflictModalOpen(true);
+        }
 
         if (importCount > 0) {
           setMembers(getMembers());
-          triggerSuccess(`Successfully imported ${importCount} new members. ${duplicateCount > 0 ? `(${duplicateCount} email conflicts skipped — see below)` : ''}`);
+          triggerSuccess(`Successfully imported ${importCount} new members.${duplicateCount > 0 ? ` (${duplicateCount} email conflict${duplicateCount === 1 ? '' : 's'} detected — review prompt)` : ''}`);
+        } else if (rosterConflicts.length > 0) {
+          setErrorMsg('');
         } else if (duplicateCount > 0) {
-          triggerError(`No new members imported. ${duplicateCount} email conflicts found in file — see below.`);
+          triggerError(`No new members imported. ${duplicateCount} duplicate email conflicts found in file — see below.`);
         } else {
           triggerError('No valid member rows found in the CSV.');
         }
@@ -893,6 +926,40 @@ export default function DirectoryPage() {
       }
     };
     reader.readAsText(file);
+  };
+
+  const handleApplyConflictUpdates = async () => {
+    const selected = pendingConflictUpdates.filter(c => c.selected);
+    if (selected.length === 0) {
+      setIsConflictModalOpen(false);
+      return;
+    }
+    setIsApplyingConflictUpdates(true);
+    try {
+      const entries = selected.map(({ existingMember, incoming }) => ({
+        id: existingMember.id,
+        updates: {
+          name: incoming.name,
+          role: incoming.role,
+          tier: incoming.tier,
+          division: incoming.division,
+          department: incoming.department,
+          ...(incoming.memberCampus ? { memberCampus: incoming.memberCampus } : {}),
+          program: incoming.program,
+          batch: incoming.batch,
+        },
+      }));
+      await bulkUpdateMembersIndividually(entries, user?.name || 'Admin');
+      setMembers(getMembers());
+      setPendingConflictUpdates([]);
+      setEmailConflicts([]);
+      setIsConflictModalOpen(false);
+      triggerSuccess(`Updated ${entries.length} existing member${entries.length === 1 ? '' : 's'} using the uploaded CSV.`);
+    } catch (err: any) {
+      triggerError(err?.message || 'Failed to update conflicting members from CSV.');
+    } finally {
+      setIsApplyingConflictUpdates(false);
+    }
   };
 
   const handleDownloadEmailConflicts = () => {
@@ -1249,7 +1316,16 @@ export default function DirectoryPage() {
               {emailConflicts.length} row{emailConflicts.length === 1 ? '' : 's'} skipped during the last import — the email address already exists in the roster.
             </span>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {pendingConflictUpdates.length > 0 && (
+              <button
+                onClick={() => setIsConflictModalOpen(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-accent hover:bg-primary-light text-white text-xs font-semibold rounded-xl transition-all cursor-pointer shadow-sm"
+              >
+                <CheckCircle className="h-3.5 w-3.5" />
+                Review &amp; Update from CSV ({pendingConflictUpdates.length})
+              </button>
+            )}
             <button
               onClick={handleDownloadEmailConflicts}
               className="flex items-center gap-1.5 px-3 py-1.5 bg-warning/20 hover:bg-warning/30 text-warning text-xs font-semibold rounded-xl transition-all cursor-pointer border border-warning/40"
@@ -1258,7 +1334,7 @@ export default function DirectoryPage() {
               Download Conflict Report
             </button>
             <button
-              onClick={() => setEmailConflicts([])}
+              onClick={() => { setEmailConflicts([]); setPendingConflictUpdates([]); }}
               className="p-1.5 text-theme-text-secondary hover:text-theme-text-primary hover:bg-theme-border/20 rounded-lg transition-all cursor-pointer"
               title="Dismiss"
             >
@@ -3080,6 +3156,140 @@ export default function DirectoryPage() {
           </div>
         </div>
       )}
+
+      {/* CSV Email Conflicts Resolution Modal */}
+      {isConflictModalOpen && pendingConflictUpdates.length > 0 && (() => {
+        const selectedCount = pendingConflictUpdates.filter(c => c.selected).length;
+        const allSelected = selectedCount === pendingConflictUpdates.length;
+
+        return (
+          <div
+            onClick={() => setIsConflictModalOpen(false)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-in fade-in duration-200"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="glass-panel w-full max-w-2xl rounded-3xl p-6 flex flex-col space-y-4 relative border border-white/15 shadow-2xl max-h-[88vh]"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="h-9 w-9 rounded-xl bg-warning/15 border border-warning/30 flex items-center justify-center shrink-0">
+                    <ShieldAlert className="h-5 w-5 text-warning" />
+                  </div>
+                  <div>
+                    <h2 className="text-base font-bold text-theme-text-primary">
+                      Email Conflicts Detected ({pendingConflictUpdates.length})
+                    </h2>
+                    <p className="text-xs text-theme-text-secondary mt-0.5">
+                      These email addresses already exist in the roster. Would you like to update their information based on the uploaded CSV?
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsConflictModalOpen(false)}
+                  className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-theme-border/30 text-theme-text-secondary hover:text-theme-text-primary transition-all cursor-pointer shrink-0"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between text-xs border-y border-theme-border/30 py-2">
+                <label className="flex items-center gap-2 font-semibold text-theme-text-primary cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={allSelected}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setPendingConflictUpdates(prev => prev.map(item => ({ ...item, selected: checked })));
+                    }}
+                    className="rounded border-theme-border/50 accent-accent h-4 w-4 cursor-pointer"
+                  />
+                  {allSelected ? 'Deselect All' : 'Select All'} ({selectedCount} of {pendingConflictUpdates.length} selected to update)
+                </label>
+                <button
+                  type="button"
+                  onClick={handleDownloadEmailConflicts}
+                  className="flex items-center gap-1 text-warning hover:underline font-semibold cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download Conflict CSV
+                </button>
+              </div>
+
+              <div className="overflow-y-auto space-y-2.5 pr-1 flex-1 min-h-0">
+                {pendingConflictUpdates.map(({ existingMember, incoming, selected }, idx) => (
+                  <label
+                    key={existingMember.id}
+                    className={`flex items-start gap-3 p-3 rounded-2xl border transition-all cursor-pointer ${
+                      selected
+                        ? 'bg-accent/10 border-accent/35'
+                        : 'bg-theme-background/30 border-theme-border/30 opacity-75'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selected}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setPendingConflictUpdates(prev =>
+                          prev.map((item, i) => (i === idx ? { ...item, selected: checked } : item))
+                        );
+                      }}
+                      className="mt-1 rounded border-theme-border/50 accent-accent h-4 w-4 cursor-pointer shrink-0"
+                    />
+                    <div className="flex-1 min-w-0 text-xs space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-theme-text-primary truncate">{existingMember.name}</span>
+                        <span className="text-[11px] font-mono text-theme-text-secondary truncate">{existingMember.email}</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                        <div className="p-2 rounded-xl bg-theme-background/40 border border-theme-border/25">
+                          <div className="font-semibold text-theme-text-secondary uppercase tracking-wider text-[10px] mb-0.5">Current</div>
+                          <div className="text-theme-text-primary font-medium truncate">{existingMember.role}</div>
+                          <div className="text-theme-text-secondary truncate">
+                            {[existingMember.division, existingMember.department, existingMember.memberCampus || 'GG Campus'].filter(Boolean).join(' · ')}
+                          </div>
+                        </div>
+                        <div className="p-2 rounded-xl bg-accent/10 border border-accent/25">
+                          <div className="font-semibold text-accent uppercase tracking-wider text-[10px] mb-0.5">Updated (CSV)</div>
+                          <div className="text-theme-text-primary font-medium truncate">{incoming.name !== existingMember.name ? `${incoming.name} · ` : ''}{incoming.role}</div>
+                          <div className="text-theme-text-secondary truncate">
+                            {[incoming.division, incoming.department, incoming.memberCampus || existingMember.memberCampus || 'GG Campus'].filter(Boolean).join(' · ')}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </label>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-theme-border/30">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingConflictUpdates([]);
+                    setIsConflictModalOpen(false);
+                  }}
+                  className="px-4 py-2 bg-theme-border/30 hover:bg-theme-border/50 text-theme-text-primary text-xs font-semibold rounded-xl transition-all cursor-pointer"
+                >
+                  Skip All (Keep Existing)
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedCount === 0 || isApplyingConflictUpdates}
+                  onClick={handleApplyConflictUpdates}
+                  className="px-4 py-2 bg-accent hover:bg-primary-light text-white text-xs font-semibold rounded-xl transition-all shadow-md shadow-accent/15 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {isApplyingConflictUpdates
+                    ? 'Updating...'
+                    : `Update ${selectedCount} Member${selectedCount === 1 ? '' : 's'} from CSV`}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
     </div>
   );

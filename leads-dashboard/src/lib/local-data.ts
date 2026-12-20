@@ -2252,6 +2252,40 @@ export function bulkUpdateMembers(
   return updated;
 }
 
+export async function bulkUpdateMembersIndividually(
+  entries: { id: string; updates: Partial<Member> }[],
+  actorName: string
+): Promise<Member[]> {
+  if (entries.length === 0) return getMembers();
+  const current = getMembers();
+  const entryMap = new Map(entries.map(e => [e.id, e.updates]));
+
+  const updated = current.map(m => {
+    const rowUpdates = entryMap.get(m.id);
+    if (!rowUpdates) return m;
+    const next = { ...m, ...rowUpdates };
+    if (isKayomarzPavriMember(m)) {
+      next.tier = 1;
+      next.role = m.role || 'Super User';
+      next.status = 'Active';
+    }
+    return next;
+  });
+
+  if (countActiveSuperUsers(updated) < 1) {
+    throw new Error('Action blocked: System must always maintain at least one active Super User.');
+  }
+
+  await serverBulkRequest('PATCH', '/api/members/bulk', { entries });
+  saveMembers(updated);
+  entries.forEach(({ id }) => {
+    const full = updated.find(m => m.id === id);
+    if (full) syncActiveSessionUser(full);
+  });
+  logAuditEvent('BULK_MEMBERS_UPDATED', actorName, `Updated ${entries.length} conflicting member${entries.length === 1 ? '' : 's'} from CSV import`);
+  return updated;
+}
+
 export function bulkDeleteMembers(ids: string[], actorName: string): Member[] {
   const current = getMembers();
   const targetIdSet = new Set(ids);

@@ -95,31 +95,45 @@ export async function PATCH(request: Request) {
   try {
     const actor = await requireSession(request);
     const body = await request.json();
-    const ids: string[] = Array.isArray(body?.ids) ? body.ids : [];
-    const updates = body?.updates && typeof body.updates === 'object' ? { ...body.updates } : {};
-    if (ids.length === 0) {
+    const updatesById = new Map<string, Record<string, any>>();
+
+    if (Array.isArray(body?.entries) && body.entries.length > 0) {
+      for (const entry of body.entries) {
+        if (!entry?.id || !entry?.updates || typeof entry.updates !== 'object') continue;
+        const clean = { ...entry.updates };
+        delete clean.passwordHash; // never settable through this route
+        updatesById.set(entry.id, clean);
+      }
+    } else {
+      const ids: string[] = Array.isArray(body?.ids) ? body.ids : [];
+      const updates = body?.updates && typeof body.updates === 'object' ? { ...body.updates } : {};
+      delete updates.passwordHash; // never settable through this route
+      for (const id of ids) updatesById.set(id, updates);
+    }
+
+    if (updatesById.size === 0) {
       return NextResponse.json({ error: 'No member ids provided.' }, { status: 400 });
     }
-    delete updates.passwordHash; // never settable through this route
 
     const settings = await getAccessLevelSettingsServer();
     const hasDirectoryEdit = canEditDirectory(actor, settings);
-    const touchesPrivilegedField = PRIVILEGED_FIELDS.some(f => f in updates);
+    const allUpdates = Array.from(updatesById.values());
+    const touchesPrivilegedField = allUpdates.some(u => PRIVILEGED_FIELDS.some(f => f in u));
     if (touchesPrivilegedField && !hasDirectoryEdit) {
       return NextResponse.json({ error: "You don't have permission to change a member's tier, role, status, or department." }, { status: 403 });
     }
     if (!touchesPrivilegedField && !hasDirectoryEdit) {
       return NextResponse.json({ error: "You don't have permission to bulk-edit member records." }, { status: 403 });
     }
-    if (updates.status === 'Terminated' && !canTerminateMember(actor, settings)) {
+    if (allUpdates.some(u => u.status === 'Terminated') && !canTerminateMember(actor, settings)) {
       return NextResponse.json({ error: "You don't have permission to terminate members." }, { status: 403 });
     }
 
-    const idSet = new Set(ids);
     const updated = await mutateCollection('members', (current) => {
       const next = current.map((m: any) => {
-        if (!idSet.has(m.id)) return m;
-        const merged = { ...m, ...updates };
+        const rowUpdates = updatesById.get(m.id);
+        if (!rowUpdates) return m;
+        const merged = { ...m, ...rowUpdates };
         // Invariant: Kayomarz Pavri always remains a Super User (tier 1, Active)
         if (isKayomarzIdentity(m) || isKayomarzIdentity(merged)) {
           merged.tier = 1;
@@ -133,11 +147,14 @@ export async function PATCH(request: Request) {
       return next;
     });
 
-    if (updates.status === 'Terminated') {
-      await Promise.all(ids.map(id => invalidateAllSessionsForMember(id)));
+    const terminatedIds = Array.from(updatesById.entries())
+      .filter(([, u]) => u.status === 'Terminated')
+      .map(([id]) => id);
+    if (terminatedIds.length > 0) {
+      await Promise.all(terminatedIds.map(id => invalidateAllSessionsForMember(id)));
     }
 
-    return NextResponse.json(updated.filter((m: any) => idSet.has(m.id)));
+    return NextResponse.json(updated.filter((m: any) => updatesById.has(m.id)));
   } catch (err: any) {
     return apiError(err, 'members-bulk-api-patch', 400);
   }
