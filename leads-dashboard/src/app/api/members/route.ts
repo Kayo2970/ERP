@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { readCollection, mutateCollection } from '@/lib/server-db';
 import { createActivationTokenAndSendEmail } from '@/lib/account-activation';
 import { requireSession } from '@/lib/session';
-import { getAccessLevelSettingsServer, canAddMember, isSuperUser } from '@/lib/permissions-server';
+import { getAccessLevelSettingsServer, canAddMember, isSuperUser, isCentreHead } from '@/lib/permissions-server';
 import { parseJsonBody, MemberWriteSchema } from '@/lib/validation';
 import { apiError } from '@/lib/api-error';
 
@@ -38,7 +38,7 @@ export async function POST(request: Request) {
       ...member,
       mustSetupPassword: true,
     };
-    if (!isSuperUser(actor) || !newMemberPayload.approverOverrideId || newMemberPayload.approverOverrideId === newMemberPayload.id) {
+    if (!isCentreHead(actor, settings) || !newMemberPayload.approverOverrideId || newMemberPayload.approverOverrideId === newMemberPayload.id) {
       delete newMemberPayload.approverOverrideId;
     }
     const updated = await mutateCollection('members', (current) => {

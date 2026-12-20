@@ -3,7 +3,7 @@ import { mutateCollection } from '@/lib/server-db';
 import { purgeMemberArtifacts } from '@/lib/cascade-delete';
 import { createActivationTokenAndSendEmail } from '@/lib/account-activation';
 import { requireSession, invalidateAllSessionsForMember } from '@/lib/session';
-import { getAccessLevelSettingsServer, canAddMember, canEditDirectory, canTerminateMember } from '@/lib/permissions-server';
+import { getAccessLevelSettingsServer, canAddMember, canEditDirectory, canTerminateMember, isSuperUser, isCentreHead } from '@/lib/permissions-server';
 import { isKayomarzIdentity, countActiveSuperUsersServer, PRIVILEGED_FIELDS } from '@/lib/member-guard';
 import { apiError } from '@/lib/api-error';
 
@@ -117,6 +117,8 @@ export async function PATCH(request: Request) {
 
     const settings = await getAccessLevelSettingsServer();
     const hasDirectoryEdit = canEditDirectory(actor, settings);
+    const canAssignApprover = isCentreHead(actor, settings);
+    const canOverrideTier = isSuperUser(actor);
     const allUpdates = Array.from(updatesById.values());
     const touchesPrivilegedField = allUpdates.some(u => PRIVILEGED_FIELDS.some(f => f in u));
     if (touchesPrivilegedField && !hasDirectoryEdit) {
@@ -131,9 +133,31 @@ export async function PATCH(request: Request) {
 
     const updated = await mutateCollection('members', (current) => {
       const next = current.map((m: any) => {
-        const rowUpdates = updatesById.get(m.id);
-        if (!rowUpdates) return m;
+        const rawUpdates = updatesById.get(m.id);
+        if (!rawUpdates) return m;
+        const rowUpdates = { ...rawUpdates };
+        if ('tier' in rowUpdates && !canOverrideTier && !('division' in rowUpdates)) {
+          delete rowUpdates.tier;
+        }
+        let clearApproverOverride = false;
+        if ('approverOverrideId' in rowUpdates) {
+          if (!canAssignApprover) {
+            delete rowUpdates.approverOverrideId;
+          } else if (!rowUpdates.approverOverrideId) {
+            clearApproverOverride = true;
+            delete rowUpdates.approverOverrideId;
+          } else if (rowUpdates.approverOverrideId === m.id) {
+            // Never assign a member as their own reporting manager during bulk edit
+            delete rowUpdates.approverOverrideId;
+          } else {
+            const target = current.find((t: any) => t.id === rowUpdates.approverOverrideId && t.status !== 'Terminated');
+            if (!target) {
+              throw new Error('Selected reporting manager was not found or is terminated.');
+            }
+          }
+        }
         const merged = { ...m, ...rowUpdates };
+        if (clearApproverOverride) delete merged.approverOverrideId;
         // Invariant: Kayomarz Pavri always remains a Super User (tier 1, Active)
         if (isKayomarzIdentity(m) || isKayomarzIdentity(merged)) {
           merged.tier = 1;

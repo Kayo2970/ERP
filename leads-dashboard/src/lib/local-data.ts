@@ -2208,17 +2208,23 @@ export function syncActiveSessionUser(member: Member): void {
 
 export function bulkUpdateMembers(
   ids: string[],
-  updates: Partial<Pick<Member, 'division' | 'role' | 'batch' | 'tier'>>,
+  updates: Partial<Member>,
   actorName: string
 ): Member[] {
   const current = getMembers();
   const targetIdSet = new Set(ids);
   let updatedCount = 0;
+  const clearApproverOverride = 'approverOverrideId' in updates && !updates.approverOverrideId;
 
   const updated = current.map(m => {
     if (targetIdSet.has(m.id)) {
       updatedCount++;
-      const next = { ...m, ...updates };
+      const rowUpdates = { ...updates };
+      if (rowUpdates.approverOverrideId && rowUpdates.approverOverrideId === m.id) {
+        delete rowUpdates.approverOverrideId;
+      }
+      const next = { ...m, ...rowUpdates };
+      if (clearApproverOverride) delete next.approverOverrideId;
       // Security: Kayomarz Pavri always remains Tier 1 Super User
       if (isKayomarzPavriMember(m)) {
         next.tier = 1;
@@ -2237,7 +2243,8 @@ export function bulkUpdateMembers(
   saveMembers(updated);
   // One PATCH for the whole selection instead of one per member — see
   // /api/members/bulk's doc comment.
-  serverBulkRequest('PATCH', '/api/members/bulk', { ids, updates }).catch(err =>
+  const patchUpdates = clearApproverOverride ? { ...updates, approverOverrideId: '' } : updates;
+  serverBulkRequest('PATCH', '/api/members/bulk', { ids, updates: patchUpdates }).catch(err =>
     console.warn('[api] Bulk member update failed to sync to server:', err)
   );
   ids.forEach(id => {

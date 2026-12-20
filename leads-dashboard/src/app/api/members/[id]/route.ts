@@ -3,7 +3,7 @@ import { mutateCollection } from '@/lib/server-db';
 import { purgeMemberArtifacts } from '@/lib/cascade-delete';
 import { deleteStoredFile, saveBase64File } from '@/lib/file-storage';
 import { requireSession } from '@/lib/session';
-import { getAccessLevelSettingsServer, canEditDirectory, canTerminateMember, isSuperUser } from '@/lib/permissions-server';
+import { getAccessLevelSettingsServer, canEditDirectory, canTerminateMember, isSuperUser, isCentreHead } from '@/lib/permissions-server';
 import { invalidateAllSessionsForMember } from '@/lib/session';
 import { isKayomarzIdentity, countActiveSuperUsersServer, PRIVILEGED_FIELDS } from '@/lib/member-guard';
 import { parseJsonBody, MemberWriteSchema } from '@/lib/validation';
@@ -48,9 +48,10 @@ export async function PATCH(
     if ('cardDesignationOverride' in updates && !isSuperUser(actor)) {
       delete updates.cardDesignationOverride;
     }
+    const settings = await getAccessLevelSettingsServer();
     let clearApproverOverride = false;
     if ('approverOverrideId' in updates) {
-      if (!isSuperUser(actor)) {
+      if (!isCentreHead(actor, settings)) {
         delete updates.approverOverrideId;
       } else if (!updates.approverOverrideId) {
         clearApproverOverride = true;
@@ -61,7 +62,6 @@ export async function PATCH(
     }
 
     const isSelf = actor.id === id;
-    const settings = await getAccessLevelSettingsServer();
     const hasDirectoryEdit = canEditDirectory(actor, settings);
     const touchesPrivilegedField = PRIVILEGED_FIELDS.some(f => f in updates);
 

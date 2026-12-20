@@ -299,10 +299,22 @@ export default function DirectoryPage() {
   // Bulk Edit Form State
   const [bulkDivision, setBulkDivision] = useState<MemberDivision | ''>('');
   const [bulkRole, setBulkRole] = useState('');
+  const [bulkDepartment, setBulkDepartment] = useState<string>(STANDARDIZED_DEPARTMENTS[0]);
+  const [bulkCampus, setBulkCampus] = useState<'GG Campus' | 'RTC Campus'>('GG Campus');
+  const [bulkProgram, setBulkProgram] = useState('');
   const [bulkBatch, setBulkBatch] = useState('');
+  const [bulkPhone, setBulkPhone] = useState('');
+  const [bulkTier, setBulkTier] = useState<number>(5);
+  const [bulkApproverOverrideId, setBulkApproverOverrideId] = useState<string>('');
   const [applyDivision, setApplyDivision] = useState(true);
   const [applyRole, setApplyRole] = useState(false);
+  const [applyDepartment, setApplyDepartment] = useState(false);
+  const [applyCampus, setApplyCampus] = useState(false);
+  const [applyProgram, setApplyProgram] = useState(false);
   const [applyBatch, setApplyBatch] = useState(false);
+  const [applyPhone, setApplyPhone] = useState(false);
+  const [applyTier, setApplyTier] = useState(false);
+  const [applyApproverOverride, setApplyApproverOverride] = useState(false);
 
   // Edit Member Form State
   const [editingMember, setEditingMember] = useState<Member | null>(null);
@@ -655,6 +667,7 @@ export default function DirectoryPage() {
     }
 
     const isSuperUser = user?.tier === 1;
+    const canAssignReportingManager = isSuperUser || isCentreHead(user);
     const isTargetKayomarz = isKayomarzPavri(editingMember);
     const derived = deriveMemberRoleAndDepartment(editDivision, {
       facultyPosition: editFacultyPosition,
@@ -668,8 +681,8 @@ export default function DirectoryPage() {
     const finalRole = (isTargetKayomarz && editCustomRole.trim()) ? editCustomRole.trim() : derived.role;
     const finalTier = isSuperUser ? editTierOverride : derived.tier;
     const tierChanged = isSuperUser && finalTier !== editingMember.tier;
-    const finalApproverOverrideId = isSuperUser ? (editApproverOverrideId || undefined) : editingMember.approverOverrideId;
-    const approverOverrideChanged = isSuperUser && (finalApproverOverrideId || '') !== (editingMember.approverOverrideId || '');
+    const finalApproverOverrideId = canAssignReportingManager ? (editApproverOverrideId || undefined) : editingMember.approverOverrideId;
+    const approverOverrideChanged = canAssignReportingManager && (finalApproverOverrideId || '') !== (editingMember.approverOverrideId || '');
 
     updateMember(editingMember.id, {
       name: editName.trim(),
@@ -682,7 +695,7 @@ export default function DirectoryPage() {
       memberCampus: editMemberCampus,
       batch: editDivision === 'Alumni' ? editBatch.trim() : undefined,
       phone: editPhone.trim() || undefined,
-      ...(isSuperUser ? { approverOverrideId: finalApproverOverrideId } : {}),
+      ...(canAssignReportingManager ? { approverOverrideId: finalApproverOverrideId } : {}),
       // A restricted (non-admin) editor spends their one-time edit the moment
       // they save — a full admin can keep editing the same record anytime.
       ...(isRestrictedDirectoryEditor(user) ? { selfEditUsedAt: new Date().toISOString() } : {}),
@@ -1096,6 +1109,7 @@ export default function DirectoryPage() {
   const canViewRoster = canViewFullDirectory(user);
 
   const isCurrentSuperUser = canViewHiddenAccounts(user);
+  const canAssignReportingManager = user?.tier === 1 || isCentreHead(user);
 
   // A pending/rejected roster addition is only shown to its submitter, the
   // Centre Head (its resolved approver), and the Super User — everyone else
@@ -1273,13 +1287,24 @@ export default function DirectoryPage() {
     e.preventDefault();
     if (selectedMemberIds.length === 0) return;
 
-    if (!applyDivision && !applyRole && !applyBatch) {
+    const anySelected =
+      applyDivision ||
+      applyRole ||
+      applyDepartment ||
+      applyCampus ||
+      applyProgram ||
+      applyBatch ||
+      applyPhone ||
+      (user?.tier === 1 && applyTier) ||
+      (canAssignReportingManager && applyApproverOverride);
+
+    if (!anySelected) {
       triggerError('Please select at least one field to update.');
       return;
     }
 
     try {
-      const updates: Partial<Pick<Member, 'division' | 'role' | 'batch' | 'tier'>> = {};
+      const updates: Partial<Member> = {};
       if (applyDivision && bulkDivision) {
         updates.division = bulkDivision as MemberDivision;
         updates.tier = deriveMemberRoleAndDepartment(bulkDivision as MemberDivision, {}).tier;
@@ -1287,8 +1312,26 @@ export default function DirectoryPage() {
       if (applyRole && bulkRole.trim()) {
         updates.role = bulkRole.trim();
       }
+      if (applyDepartment) {
+        updates.department = bulkDepartment.trim() || undefined;
+      }
+      if (applyCampus) {
+        updates.memberCampus = bulkCampus;
+      }
+      if (applyProgram) {
+        updates.program = bulkProgram.trim() || undefined;
+      }
       if (applyBatch) {
         updates.batch = bulkBatch.trim() || undefined;
+      }
+      if (applyPhone) {
+        updates.phone = bulkPhone.trim() || undefined;
+      }
+      if (user?.tier === 1 && applyTier) {
+        updates.tier = bulkTier;
+      }
+      if (canAssignReportingManager && applyApproverOverride) {
+        updates.approverOverrideId = bulkApproverOverrideId || undefined;
       }
 
       bulkUpdateMembers(selectedMemberIds, updates, user?.name || 'Admin');
@@ -1299,10 +1342,22 @@ export default function DirectoryPage() {
       // Reset form
       setBulkDivision('');
       setBulkRole('');
+      setBulkDepartment(STANDARDIZED_DEPARTMENTS[0]);
+      setBulkCampus('GG Campus');
+      setBulkProgram('');
       setBulkBatch('');
+      setBulkPhone('');
+      setBulkTier(5);
+      setBulkApproverOverrideId('');
       setApplyDivision(true);
       setApplyRole(false);
+      setApplyDepartment(false);
+      setApplyCampus(false);
+      setApplyProgram(false);
       setApplyBatch(false);
+      setApplyPhone(false);
+      setApplyTier(false);
+      setApplyApproverOverride(false);
     } catch (err: any) {
       triggerError(err.message || 'Failed to apply uniform changes.');
     }
@@ -1862,15 +1917,15 @@ export default function DirectoryPage() {
                                 Reset Pending
                               </span>
                             )}
-                            {user?.tier === 1 && member.approverOverrideId && (() => {
+                            {canAssignReportingManager && member.approverOverrideId && (() => {
                               const overrideTarget = members.find(m => m.id === member.approverOverrideId && m.status !== 'Terminated');
                               return overrideTarget ? (
                                 <span
                                   className="inline-flex items-center gap-1 text-[9px] font-semibold px-1.5 py-0.5 rounded-full border bg-warning/15 text-warning border-warning/30"
-                                  title={`Manual approval override: approvals for ${member.name} route to ${overrideTarget.name}.`}
+                                  title={`Reporting Manager / Approval Routing: approvals for ${member.name} route to ${overrideTarget.name}.`}
                                 >
                                   <UserCheck className="h-2.5 w-2.5" />
-                                  Approver: {overrideTarget.name}
+                                  Manager: {overrideTarget.name}
                                 </span>
                               ) : null;
                             })()}
@@ -2581,52 +2636,56 @@ export default function DirectoryPage() {
                   />
                 </div>
 
-                {user?.tier === 1 && (
+                {(user?.tier === 1 || canAssignReportingManager) && (
                   <div className="space-y-3 p-3 bg-warning/5 border border-warning/20 rounded-xl">
-                    <div className="space-y-1.5">
-                      <label className="flex items-center gap-1.5 font-medium text-warning">
-                        <ShieldAlert className="h-3.5 w-3.5" />
-                        Access Tier (Super User Override)
-                      </label>
-                      <select
-                        value={editTierOverride}
-                        onChange={(e) => setEditTierOverride(parseInt(e.target.value, 10))}
-                        className="w-full px-4 py-2.5 bg-theme-background/30 border border-warning/30 rounded-xl text-theme-text-primary focus:outline-none focus:border-warning"
-                      >
-                        {TIER_LABELS.map(({ tier, label }) => (
-                          <option key={tier} value={tier}>Tier {tier} — {label}</option>
-                        ))}
-                      </select>
-                      <p className="text-[11px] text-theme-text-secondary">
-                        Overrides the tier this member's division would normally assign. Takes effect immediately across every module — tasks, events, reimbursement approvals, and any Group Policy targeting by tier.
-                      </p>
-                    </div>
-
-                    <div className="space-y-1.5 pt-2 border-t border-warning/20">
-                      <label className="flex items-center gap-1.5 font-medium text-warning">
-                        <UserCheck className="h-3.5 w-3.5" />
-                        Approval Routing (Super User Manual Override)
-                      </label>
-                      <select
-                        value={editApproverOverrideId}
-                        onChange={(e) => setEditApproverOverrideId(e.target.value)}
-                        className="w-full px-4 py-2.5 bg-theme-background/30 border border-warning/30 rounded-xl text-theme-text-primary focus:outline-none focus:border-warning"
-                      >
-                        <option value="">Default (Automatic / Role &amp; Group Policy Routing)</option>
-                        {members
-                          .filter(m => m.id !== editingMember.id && m.status !== 'Terminated')
-                          .slice()
-                          .sort((a, b) => a.name.localeCompare(b.name))
-                          .map(m => (
-                            <option key={m.id} value={m.id}>
-                              {m.name} — {m.role} ({m.division})
-                            </option>
+                    {user?.tier === 1 && (
+                      <div className="space-y-1.5">
+                        <label className="flex items-center gap-1.5 font-medium text-warning">
+                          <ShieldAlert className="h-3.5 w-3.5" />
+                          Access Tier (Super User Override)
+                        </label>
+                        <select
+                          value={editTierOverride}
+                          onChange={(e) => setEditTierOverride(parseInt(e.target.value, 10))}
+                          className="w-full px-4 py-2.5 bg-theme-background/30 border border-warning/30 rounded-xl text-theme-text-primary focus:outline-none focus:border-warning"
+                        >
+                          {TIER_LABELS.map(({ tier, label }) => (
+                            <option key={tier} value={tier}>Tier {tier} — {label}</option>
                           ))}
-                      </select>
-                      <p className="text-[11px] text-theme-text-secondary">
-                        Manually assigns who this account goes to when seeking approval across events, tasks, forms, announcements, reports, procurement, proposals, passes/certificates, and manual approval requests.
-                      </p>
-                    </div>
+                        </select>
+                        <p className="text-[11px] text-theme-text-secondary">
+                          Overrides the tier this member's division would normally assign. Takes effect immediately across every module — tasks, events, reimbursement approvals, and any Group Policy targeting by tier.
+                        </p>
+                      </div>
+                    )}
+
+                    {canAssignReportingManager && (
+                      <div className={`space-y-1.5 ${user?.tier === 1 ? 'pt-2 border-t border-warning/20' : ''}`}>
+                        <label className="flex items-center gap-1.5 font-medium text-warning">
+                          <UserCheck className="h-3.5 w-3.5" />
+                          Reporting Manager / Approval Routing
+                        </label>
+                        <select
+                          value={editApproverOverrideId}
+                          onChange={(e) => setEditApproverOverrideId(e.target.value)}
+                          className="w-full px-4 py-2.5 bg-theme-background/30 border border-warning/30 rounded-xl text-theme-text-primary focus:outline-none focus:border-warning"
+                        >
+                          <option value="">Default (Automatic / Role &amp; Group Policy Routing)</option>
+                          {members
+                            .filter(m => m.id !== editingMember.id && m.status !== 'Terminated')
+                            .slice()
+                            .sort((a, b) => a.name.localeCompare(b.name))
+                            .map(m => (
+                              <option key={m.id} value={m.id}>
+                                {m.name} — {m.role} ({m.division})
+                              </option>
+                            ))}
+                        </select>
+                        <p className="text-[11px] text-theme-text-secondary">
+                          Assigns who this account reports to when seeking approval across events, tasks, forms, announcements, reports, procurement, proposals, passes/certificates, and manual approval requests.
+                        </p>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -2866,7 +2925,7 @@ export default function DirectoryPage() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="glass-panel w-full max-w-lg rounded-2xl p-6 border border-theme-card-border shadow-2xl space-y-5"
+            className="glass-panel w-full max-w-lg rounded-2xl p-6 border border-theme-card-border shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto"
           >
             <div className="flex items-center justify-between border-b border-theme-border/30 pb-4">
               <div>
@@ -2937,6 +2996,83 @@ export default function DirectoryPage() {
                 )}
               </div>
 
+              {/* Department Update */}
+              <div className="p-3.5 bg-theme-border/10 border border-theme-border/20 rounded-xl space-y-2">
+                <label className="flex items-center gap-2 font-semibold text-theme-text-primary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={applyDepartment}
+                    onChange={(e) => setApplyDepartment(e.target.checked)}
+                    className="rounded accent-accent h-4 w-4 cursor-pointer"
+                  />
+                  <span>Set Department</span>
+                </label>
+                {applyDepartment && (
+                  <select
+                    value={bulkDepartment}
+                    onChange={(e) => setBulkDepartment(e.target.value)}
+                    className="w-full px-3 py-2 bg-theme-background/60 border border-theme-card-border rounded-xl text-theme-text-primary focus:outline-none focus:border-accent mt-1"
+                  >
+                    {STANDARDIZED_DEPARTMENTS.map(d => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                    <option value="Executive Council">Executive Council</option>
+                    <option value="Secretariat">Secretariat</option>
+                    <option value="Coordination">Coordination</option>
+                    <option value="Events">Events</option>
+                    <option value="Industrial Connects">Industrial Connects</option>
+                    <option value="Faculty Advisory">Faculty Advisory</option>
+                    <option value="Faculty Oversight">Faculty Oversight</option>
+                    <option value="General">General</option>
+                  </select>
+                )}
+              </div>
+
+              {/* Campus Update */}
+              <div className="p-3.5 bg-theme-border/10 border border-theme-border/20 rounded-xl space-y-2">
+                <label className="flex items-center gap-2 font-semibold text-theme-text-primary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={applyCampus}
+                    onChange={(e) => setApplyCampus(e.target.checked)}
+                    className="rounded accent-accent h-4 w-4 cursor-pointer"
+                  />
+                  <span>Set Campus</span>
+                </label>
+                {applyCampus && (
+                  <select
+                    value={bulkCampus}
+                    onChange={(e) => setBulkCampus(e.target.value as 'GG Campus' | 'RTC Campus')}
+                    className="w-full px-3 py-2 bg-theme-background/60 border border-theme-card-border rounded-xl text-theme-text-primary focus:outline-none focus:border-accent mt-1"
+                  >
+                    <option value="GG Campus">GG Campus</option>
+                    <option value="RTC Campus">RTC Campus</option>
+                  </select>
+                )}
+              </div>
+
+              {/* Program Update */}
+              <div className="p-3.5 bg-theme-border/10 border border-theme-border/20 rounded-xl space-y-2">
+                <label className="flex items-center gap-2 font-semibold text-theme-text-primary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={applyProgram}
+                    onChange={(e) => setApplyProgram(e.target.checked)}
+                    className="rounded accent-accent h-4 w-4 cursor-pointer"
+                  />
+                  <span>Set Degree / Program</span>
+                </label>
+                {applyProgram && (
+                  <input
+                    type="text"
+                    value={bulkProgram}
+                    onChange={(e) => setBulkProgram(e.target.value)}
+                    placeholder="e.g. B.Tech CSE"
+                    className="w-full px-3 py-2 bg-theme-background/60 border border-theme-card-border rounded-xl text-theme-text-primary focus:outline-none focus:border-accent mt-1"
+                  />
+                )}
+              </div>
+
               {/* Batch Update */}
               <div className="p-3.5 bg-theme-border/10 border border-theme-border/20 rounded-xl space-y-2">
                 <label className="flex items-center gap-2 font-semibold text-theme-text-primary cursor-pointer">
@@ -2958,6 +3094,87 @@ export default function DirectoryPage() {
                   />
                 )}
               </div>
+
+              {/* Phone Update */}
+              <div className="p-3.5 bg-theme-border/10 border border-theme-border/20 rounded-xl space-y-2">
+                <label className="flex items-center gap-2 font-semibold text-theme-text-primary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={applyPhone}
+                    onChange={(e) => setApplyPhone(e.target.checked)}
+                    className="rounded accent-accent h-4 w-4 cursor-pointer"
+                  />
+                  <span>Set Phone Number</span>
+                </label>
+                {applyPhone && (
+                  <input
+                    type="text"
+                    value={bulkPhone}
+                    onChange={(e) => setBulkPhone(e.target.value)}
+                    placeholder="e.g. +91 9876543210"
+                    className="w-full px-3 py-2 bg-theme-background/60 border border-theme-card-border rounded-xl text-theme-text-primary focus:outline-none focus:border-accent mt-1"
+                  />
+                )}
+              </div>
+
+              {/* Access Tier (Super User only) */}
+              {user?.tier === 1 && (
+                <div className="p-3.5 bg-warning/5 border border-warning/20 rounded-xl space-y-2">
+                  <label className="flex items-center gap-2 font-semibold text-warning cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={applyTier}
+                      onChange={(e) => setApplyTier(e.target.checked)}
+                      className="rounded accent-warning h-4 w-4 cursor-pointer"
+                    />
+                    <span>Override Access Tier</span>
+                  </label>
+                  {applyTier && (
+                    <select
+                      value={bulkTier}
+                      onChange={(e) => setBulkTier(parseInt(e.target.value, 10))}
+                      className="w-full px-3 py-2 bg-theme-background/60 border border-warning/30 rounded-xl text-theme-text-primary focus:outline-none focus:border-warning mt-1"
+                    >
+                      {TIER_LABELS.map(({ tier, label }) => (
+                        <option key={tier} value={tier}>Tier {tier} — {label}</option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
+
+              {/* Reporting Manager / Approval Routing (Super User, Centre Head, & Center Advisor) */}
+              {canAssignReportingManager && (
+                <div className="p-3.5 bg-warning/5 border border-warning/20 rounded-xl space-y-2">
+                  <label className="flex items-center gap-2 font-semibold text-warning cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={applyApproverOverride}
+                      onChange={(e) => setApplyApproverOverride(e.target.checked)}
+                      className="rounded accent-warning h-4 w-4 cursor-pointer"
+                    />
+                    <span>Set Reporting Manager / Approval Routing</span>
+                  </label>
+                  {applyApproverOverride && (
+                    <select
+                      value={bulkApproverOverrideId}
+                      onChange={(e) => setBulkApproverOverrideId(e.target.value)}
+                      className="w-full px-3 py-2 bg-theme-background/60 border border-warning/30 rounded-xl text-theme-text-primary focus:outline-none focus:border-warning mt-1"
+                    >
+                      <option value="">Default (Automatic / Role &amp; Group Policy Routing)</option>
+                      {members
+                        .filter(m => m.status !== 'Terminated')
+                        .slice()
+                        .sort((a, b) => a.name.localeCompare(b.name))
+                        .map(m => (
+                          <option key={m.id} value={m.id}>
+                            {m.name} — {m.role} ({m.division})
+                          </option>
+                        ))}
+                    </select>
+                  )}
+                </div>
+              )}
 
               {/* Selected Members Preview */}
               <div className="space-y-1.5 pt-1">
