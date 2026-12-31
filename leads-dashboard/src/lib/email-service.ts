@@ -160,7 +160,7 @@ async function resolveThemeAndAttachments(options: {
   if (!options.hideHeader && (theme.headerStyle === 'branded' || theme.headerStyle === 'minimal')) {
     if (theme.headerLogoImageId) {
       logoRef = await resolveImageRef(theme.headerLogoImageId, 'leads-theme-logo');
-    } else if (theme.headerStyle === 'branded' && !options.isGreetingCard) {
+    } else if (theme.headerStyle === 'branded') {
       const buf = await getBuiltInLogoBuffer();
       if (buf) {
         if (options.forPreview) {
@@ -663,12 +663,12 @@ export function wrapInMasterEmailTemplate(options: {
   // Title bar
   const titleBarText = options.headerTitle || options.pageTitle;
   const titleBarHtml =
-    theme.showTitleBar && titleBarText
+    !isGreetingCard && theme.showTitleBar && titleBarText
       ? `<div style="background-color: ${escapeAttr(theme.titleBarBg || '#361C6A')}; color: ${escapeAttr(theme.titleBarTextColor || '#FFFFFF')}; padding: 14px 28px; border-bottom: ${theme.titleBarBorderBottomWidth || 0}px solid ${escapeAttr(theme.titleBarBorderBottomColor || '#E34A21')}; font-size: 16px; font-weight: 700; line-height: 1.35;">${escapeHtmlForTitle(titleBarText)}</div>`
       : '';
 
   // Heading inside body (when not already shown in title bar)
-  const showBodyTitle = Boolean(options.headerTitle) && !theme.showTitleBar;
+  const showBodyTitle = !isGreetingCard && Boolean(options.headerTitle) && !theme.showTitleBar;
 
   // Footer
   let footerHtml = '';

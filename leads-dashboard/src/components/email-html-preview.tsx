@@ -29,6 +29,7 @@ export function EmailHtmlPreview({
   background,
   themeId,
   themeOverrides,
+  isGreetingCard,
   rawHtml,
   className = 'w-full h-[420px] rounded-2xl border border-slate-200 dark:border-white/15 bg-slate-200',
   frameColor = '#e2e8f0',
@@ -44,6 +45,7 @@ export function EmailHtmlPreview({
   background?: Background;
   themeId?: string;
   themeOverrides?: Partial<EmailTheme>;
+  isGreetingCard?: boolean;
   rawHtml?: string;
   className?: string;
   frameColor?: string;
@@ -78,6 +80,7 @@ export function EmailHtmlPreview({
             background,
             ...(themeId ? { themeId } : {}),
             ...(themeOverrides && Object.keys(themeOverrides).length > 0 ? { themeOverrides } : {}),
+            ...(isGreetingCard ? { isGreetingCard: true } : {}),
           }),
         });
         const data = await res.json().catch(() => ({}));
@@ -91,7 +94,7 @@ export function EmailHtmlPreview({
     return () => { cancelled = true; clearTimeout(t); };
     // `background` and `themeOverrides` are tracked via serialized keys to avoid refetch loops
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subject, bodyText, bodyHtml, bodyIsHtml, category, badgeText, badgeColor, bgKey, themeId, overridesKey, rawHtml]);
+  }, [subject, bodyText, bodyHtml, bodyIsHtml, category, badgeText, badgeColor, bgKey, themeId, overridesKey, isGreetingCard, rawHtml]);
 
   const shown = rawHtml ?? (html || bodyHtml || '');
   return (

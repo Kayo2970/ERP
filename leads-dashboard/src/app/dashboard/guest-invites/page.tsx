@@ -42,7 +42,12 @@ import { MailMergeGrid } from '@/components/mail-merge-grid';
 import { MailMergeRichEditor, type MailMergeRichEditorHandle } from '@/components/mail-merge-rich-editor';
 import { applyMailMerge, findUnknownPlaceholders, htmlToPlainText, isValidEmail, plainTextToHtml } from '@/lib/mail-merge';
 import { SAFE_EMAIL_FONT_STACKS, type EmailTheme, type EmailThemeFooterStyle, type EmailThemeHeaderStyle } from '@/lib/email-themes';
-import { GreetingCardComposer } from '@/components/greeting-card-composer';
+import {
+  GreetingCardComposer,
+  buildCardHeaderOverrides,
+  getDefaultCardHeaderConfig,
+  type CardHeaderConfig,
+} from '@/components/greeting-card-composer';
 
 type ComposeMode = 'rich' | 'plain' | 'html' | 'card';
 type PreviewRenderMode = 'rendered' | 'plaintext';
@@ -76,6 +81,7 @@ interface MailMergeDraft {
   batchName?: string;
   selectedThemeId?: string;
   themeOverrides?: Partial<EmailTheme>;
+  cardHeaderConfig?: CardHeaderConfig;
   savedAt: number;
 }
 
@@ -139,6 +145,30 @@ export default function GuestInvitesPage() {
   const [showOverrides, setShowOverrides] = useState(false);
   const [cardSpec, setCardSpec] = useState<any>(undefined);
   const [appliedCard, setAppliedCard] = useState<AppliedGreetingCard | null>(null);
+  const [cardHeaderConfig, setCardHeaderConfig] = useState<CardHeaderConfig>(() =>
+    getDefaultCardHeaderConfig()
+  );
+
+  const buildEffectiveCardOverrides = (includeFooter: boolean): Partial<EmailTheme> => ({
+    ...themeOverrides,
+    ...buildCardHeaderOverrides(cardHeaderConfig),
+    footerStyle: includeFooter
+      ? themeOverrides.footerStyle && themeOverrides.footerStyle !== 'hidden'
+        ? themeOverrides.footerStyle
+        : 'beige'
+      : 'hidden',
+    showAutomatedNotice: false,
+    showOwnershipLine: false,
+  });
+
+  const refreshThemes = () => {
+    fetch('/api/email/themes', { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.themes)) setThemes(data.themes);
+      })
+      .catch(() => {});
+  };
 
   const updateOverride = <K extends keyof EmailTheme>(key: K, value: EmailTheme[K] | undefined) => {
     setThemeOverrides((prev) => {
@@ -182,6 +212,17 @@ export default function GuestInvitesPage() {
         if (typeof parsed.batchName === 'string') setBatchName(parsed.batchName);
         if (typeof parsed.selectedThemeId === 'string') setSelectedThemeId(parsed.selectedThemeId);
         if (parsed.themeOverrides && typeof parsed.themeOverrides === 'object') setThemeOverrides(parsed.themeOverrides);
+        if (parsed.cardHeaderConfig && typeof parsed.cardHeaderConfig === 'object') {
+          const base = getDefaultCardHeaderConfig();
+          setCardHeaderConfig({
+            enabled: Boolean(parsed.cardHeaderConfig.enabled),
+            mode: parsed.cardHeaderConfig.mode === 'custom' ? 'custom' : 'default',
+            custom:
+              parsed.cardHeaderConfig.custom && typeof parsed.cardHeaderConfig.custom === 'object'
+                ? { ...base.custom, ...parsed.cardHeaderConfig.custom }
+                : base.custom,
+          });
+        }
         if (typeof parsed.savedAt === 'number') setDraftSavedAt(parsed.savedAt);
         setHasSavedDraft(true);
       }
@@ -196,12 +237,7 @@ export default function GuestInvitesPage() {
       setMembers(getMembers());
     };
     refreshDirectory();
-    fetch('/api/email/themes', { headers: authHeaders() })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (data && Array.isArray(data.themes)) setThemes(data.themes);
-      })
-      .catch(() => {});
+    refreshThemes();
     window.addEventListener('leads-data-sync', refreshDirectory);
     window.addEventListener('storage', refreshDirectory);
     return () => {
@@ -237,6 +273,7 @@ export default function GuestInvitesPage() {
           batchName,
           selectedThemeId,
           themeOverrides,
+          cardHeaderConfig,
           savedAt: now,
         };
         localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
@@ -263,6 +300,7 @@ export default function GuestInvitesPage() {
     batchName,
     selectedThemeId,
     themeOverrides,
+    cardHeaderConfig,
     hasSavedDraft,
   ]);
 
@@ -288,6 +326,7 @@ export default function GuestInvitesPage() {
     setThemeOverrides({});
     setCardSpec(undefined);
     setAppliedCard(null);
+    setCardHeaderConfig(getDefaultCardHeaderConfig());
     setAttachments([]);
     setAttachmentError('');
     setHasSavedDraft(false);
@@ -550,17 +589,7 @@ export default function GuestInvitesPage() {
       : baseAttachments;
     const bodyIsHtml = useCard || composeMode !== 'plain';
     const effectiveOverrides: Partial<EmailTheme> | undefined = useCard
-      ? {
-          ...themeOverrides,
-          headerStyle: 'hidden',
-          footerStyle: appliedCard.includeFooter
-            ? themeOverrides.footerStyle && themeOverrides.footerStyle !== 'hidden'
-              ? themeOverrides.footerStyle
-              : 'beige'
-            : 'hidden',
-          showAutomatedNotice: false,
-          showOwnershipLine: false,
-        }
+      ? buildEffectiveCardOverrides(appliedCard.includeFooter)
       : overrideCount > 0
         ? themeOverrides
         : undefined;
@@ -873,22 +902,24 @@ export default function GuestInvitesPage() {
                       Applies only to this send — saved theme defaults are never changed.
                     </p>
                     <div className="grid grid-cols-2 gap-2">
-                      <label className="space-y-1">
-                        <span className="text-theme-text-secondary">Header style</span>
-                        <select
-                          value={themeOverrides.headerStyle ?? ''}
-                          onChange={(e) =>
-                            updateOverride('headerStyle', (e.target.value || undefined) as EmailThemeHeaderStyle | undefined)
-                          }
-                          className="w-full rounded-lg border border-theme-card-border bg-theme-background/60 px-2 py-1 text-[11px] text-theme-text-primary"
-                        >
-                          <option value="">Theme default</option>
-                          <option value="branded">Branded</option>
-                          <option value="banner">Banner</option>
-                          <option value="minimal">Minimal</option>
-                          <option value="hidden">Hidden</option>
-                        </select>
-                      </label>
+                      {!isCardMode && (
+                        <label className="space-y-1">
+                          <span className="text-theme-text-secondary">Header style</span>
+                          <select
+                            value={themeOverrides.headerStyle ?? ''}
+                            onChange={(e) =>
+                              updateOverride('headerStyle', (e.target.value || undefined) as EmailThemeHeaderStyle | undefined)
+                            }
+                            className="w-full rounded-lg border border-theme-card-border bg-theme-background/60 px-2 py-1 text-[11px] text-theme-text-primary"
+                          >
+                            <option value="">Theme default</option>
+                            <option value="branded">Branded</option>
+                            <option value="banner">Banner</option>
+                            <option value="minimal">Minimal</option>
+                            <option value="hidden">Hidden</option>
+                          </select>
+                        </label>
+                      )}
                       <label className="space-y-1">
                         <span className="text-theme-text-secondary">Footer style</span>
                         <select
@@ -1113,6 +1144,10 @@ export default function GuestInvitesPage() {
                       compact
                       value={cardSpec}
                       onChange={setCardSpec}
+                      headerConfig={cardHeaderConfig}
+                      onHeaderConfigChange={setCardHeaderConfig}
+                      baseThemeForSave={themes.find((t) => t.id === selectedThemeId)}
+                      onThemeSaved={() => refreshThemes()}
                       onApply={(res) => {
                         setCardSpec(res.spec);
                         setAppliedCard({
@@ -1374,14 +1409,26 @@ export default function GuestInvitesPage() {
                       title="Guest invite preview"
                       subject={mergedPreviewSubject}
                       bodyText={mergedPreviewPlain}
-                      bodyHtml={composeMode !== 'plain' && composeMode !== 'card' ? mergedPreviewBody : undefined}
-                      bodyIsHtml={composeMode !== 'plain' && composeMode !== 'card'}
+                      bodyHtml={
+                        composeMode === 'card'
+                          ? appliedCard?.previewHtml
+                          : composeMode !== 'plain'
+                            ? mergedPreviewBody
+                            : undefined
+                      }
+                      bodyIsHtml={composeMode !== 'plain'}
+                      isGreetingCard={composeMode === 'card' && appliedCard !== null}
                       category="GUEST_INVITE"
                       badgeText={resolveBadgeText()}
                       background={backgroundChoiceFor(bgPick)}
                       themeId={selectedThemeId || undefined}
-                      themeOverrides={overrideCount > 0 ? themeOverrides : undefined}
-                      rawHtml={composeMode === 'card' && appliedCard ? appliedCard.previewHtml : undefined}
+                      themeOverrides={
+                        composeMode === 'card' && appliedCard
+                          ? buildEffectiveCardOverrides(appliedCard.includeFooter)
+                          : overrideCount > 0
+                            ? themeOverrides
+                            : undefined
+                      }
                       className="w-full h-[460px] rounded-2xl border border-theme-border/30 bg-slate-200"
                     />
                   </div>
