@@ -20,7 +20,9 @@ import {
   getBuiltInThemes,
   type EmailTheme,
   type EmailThemeAlignment,
+  type EmailThemeFooterStyle,
   type EmailThemeHeaderStyle,
+  type EmailThemeSocialLinks,
 } from '@/lib/email-themes';
 import { authHeaders } from '@/lib/local-data';
 import {
@@ -43,6 +45,33 @@ export interface CardHeaderConfig {
   custom: Partial<EmailTheme>;
 }
 
+export type CardFooterMode = 'default' | 'custom';
+
+export interface CardFooterConfig {
+  mode: CardFooterMode;
+  custom: Partial<EmailTheme>;
+}
+
+const SOCIAL_LINK_FIELDS: ReadonlyArray<{ key: keyof EmailThemeSocialLinks; label: string; placeholder: string }> = [
+  { key: 'website', label: 'Website', placeholder: 'https://...' },
+  { key: 'linkedin', label: 'LinkedIn', placeholder: 'https://linkedin.com/...' },
+  { key: 'facebook', label: 'Facebook', placeholder: 'https://facebook.com/...' },
+  { key: 'instagram', label: 'Instagram', placeholder: 'https://instagram.com/...' },
+  { key: 'twitter', label: 'X / Twitter', placeholder: 'https://x.com/...' },
+  { key: 'youtube', label: 'YouTube', placeholder: 'https://youtube.com/...' },
+];
+
+function emptySocialLinks(): EmailThemeSocialLinks {
+  return {
+    website: '',
+    linkedin: '',
+    facebook: '',
+    instagram: '',
+    twitter: '',
+    youtube: '',
+  };
+}
+
 function getOriginalTheme(): EmailTheme {
   const builtIns = getBuiltInThemes();
   return builtIns.find((t) => t.id === ORIGINAL_THEME_ID) ?? builtIns[0];
@@ -63,11 +92,38 @@ function getOriginalHeaderFields(): Partial<EmailTheme> {
   };
 }
 
+export function getFooterFieldsFromTheme(theme: EmailTheme): Partial<EmailTheme> {
+  const style: EmailThemeFooterStyle =
+    theme.footerStyle && theme.footerStyle !== 'hidden' ? theme.footerStyle : 'beige';
+  return {
+    footerStyle: style,
+    footerBg: theme.footerBg || '#F3EFE9',
+    footerTextColor: theme.footerTextColor || '#5C5346',
+    footerImageId: theme.footerImageId ?? '',
+    footerText: theme.footerText ?? '',
+    copyrightLine: theme.copyrightLine ?? '',
+    postalAddress: theme.postalAddress ?? '',
+    mapUrl: theme.mapUrl ?? '',
+    showSocialIcons: Boolean(theme.showSocialIcons),
+    socialLinks: {
+      ...emptySocialLinks(),
+      ...(theme.socialLinks || {}),
+    },
+  };
+}
+
 export function getDefaultCardHeaderConfig(): CardHeaderConfig {
   return {
     enabled: false,
     mode: 'default',
     custom: getOriginalHeaderFields(),
+  };
+}
+
+export function getDefaultCardFooterConfig(): CardFooterConfig {
+  return {
+    mode: 'default',
+    custom: {},
   };
 }
 
@@ -87,12 +143,50 @@ export function buildCardHeaderOverrides(config: CardHeaderConfig): Partial<Emai
   };
 }
 
+export function buildCardFooterOverrides(
+  includeFooter: boolean,
+  config: CardFooterConfig,
+  fallbackFooterStyle?: EmailThemeFooterStyle
+): Partial<EmailTheme> {
+  if (!includeFooter) {
+    return { footerStyle: 'hidden' };
+  }
+  if (config.mode === 'default') {
+    return {
+      footerStyle:
+        fallbackFooterStyle && fallbackFooterStyle !== 'hidden'
+          ? fallbackFooterStyle
+          : 'beige',
+    };
+  }
+  const c = config.custom || {};
+  const style: EmailThemeFooterStyle =
+    c.footerStyle && c.footerStyle !== 'hidden' ? c.footerStyle : 'beige';
+  return {
+    footerStyle: style,
+    footerBg: c.footerBg || '#F3EFE9',
+    footerTextColor: c.footerTextColor || '#5C5346',
+    footerImageId: c.footerImageId ?? '',
+    footerText: c.footerText ?? '',
+    copyrightLine: c.copyrightLine ?? '',
+    postalAddress: c.postalAddress ?? '',
+    mapUrl: c.mapUrl ?? '',
+    showSocialIcons: Boolean(c.showSocialIcons),
+    socialLinks: {
+      ...emptySocialLinks(),
+      ...(c.socialLinks || {}),
+    },
+  };
+}
+
 export interface GreetingCardComposerProps {
   value?: GreetingCardSpec;
   onChange?: (spec: GreetingCardSpec) => void;
   onApply?: (result: FlattenedCardResult & { previewHtml: string; spec: GreetingCardSpec }) => void;
   headerConfig?: CardHeaderConfig;
   onHeaderConfigChange?: (cfg: CardHeaderConfig) => void;
+  footerConfig?: CardFooterConfig;
+  onFooterConfigChange?: (cfg: CardFooterConfig) => void;
   baseThemeForSave?: EmailTheme;
   onThemeSaved?: (theme: EmailTheme) => void;
   compact?: boolean;
@@ -106,6 +200,8 @@ export function GreetingCardComposer({
   onApply,
   headerConfig,
   onHeaderConfigChange,
+  footerConfig,
+  onFooterConfigChange,
   baseThemeForSave,
   onThemeSaved,
   compact = false,
@@ -120,7 +216,13 @@ export function GreetingCardComposer({
   );
   const currentHeaderConfig = headerConfig ?? internalHeaderConfig;
 
+  const [internalFooterConfig, setInternalFooterConfig] = useState<CardFooterConfig>(() =>
+    getDefaultCardFooterConfig()
+  );
+  const currentFooterConfig = footerConfig ?? internalFooterConfig;
+
   const [showHeaderImagePicker, setShowHeaderImagePicker] = useState<'logo' | 'banner' | null>(null);
+  const [showFooterImagePicker, setShowFooterImagePicker] = useState(false);
   const [saveThemeName, setSaveThemeName] = useState('');
   const [savingTheme, setSavingTheme] = useState(false);
   const [saveThemeMsg, setSaveThemeMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -145,7 +247,39 @@ export function GreetingCardComposer({
     });
   };
 
-  const handleSaveHeaderAsTheme = async () => {
+  const updateFooterConfig = (next: CardFooterConfig) => {
+    if (!footerConfig) setInternalFooterConfig(next);
+    onFooterConfigChange?.(next);
+  };
+
+  const getFooterBaseFields = (): Partial<EmailTheme> =>
+    getFooterFieldsFromTheme(baseThemeForSave ?? getOriginalTheme());
+
+  const updateCustomFooter = <K extends keyof EmailTheme>(key: K, val: EmailTheme[K]) => {
+    updateFooterConfig({
+      ...currentFooterConfig,
+      custom: { ...getFooterBaseFields(), ...currentFooterConfig.custom, [key]: val },
+    });
+  };
+
+  const updateCustomFooterSocial = (key: keyof EmailThemeSocialLinks, val: string) => {
+    const base = getFooterBaseFields();
+    const prevSocial = {
+      ...emptySocialLinks(),
+      ...(base.socialLinks || {}),
+      ...(currentFooterConfig.custom.socialLinks || {}),
+    };
+    updateFooterConfig({
+      ...currentFooterConfig,
+      custom: {
+        ...base,
+        ...currentFooterConfig.custom,
+        socialLinks: { ...prevSocial, [key]: val },
+      },
+    });
+  };
+
+  const handleSaveAsTheme = async () => {
     const trimmed = saveThemeName.trim();
     if (!trimmed) {
       setSaveThemeMsg({ type: 'error', text: 'Enter a theme name first.' });
@@ -155,10 +289,16 @@ export function GreetingCardComposer({
     setSaveThemeMsg(null);
     try {
       const base = baseThemeForSave ?? getOriginalTheme();
-      const { id: _id, builtIn: _b, isOriginal: _o, createdAt: _c, updatedAt: _u, ...lookFields } = base;
+      const lookFields: Partial<EmailTheme> = { ...base };
+      delete lookFields.id;
+      delete lookFields.builtIn;
+      delete lookFields.isOriginal;
+      delete lookFields.createdAt;
+      delete lookFields.updatedAt;
       const payload = {
         ...lookFields,
         ...buildCardHeaderOverrides(currentHeaderConfig),
+        ...buildCardFooterOverrides(Boolean(spec.includeFooter), currentFooterConfig, base.footerStyle),
         name: trimmed,
       };
       const res = await fetch('/api/email/themes', {
@@ -523,7 +663,249 @@ export function GreetingCardComposer({
                   <button
                     type="button"
                     disabled={savingTheme}
-                    onClick={handleSaveHeaderAsTheme}
+                    onClick={handleSaveAsTheme}
+                    className="inline-flex items-center gap-1 rounded border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                  >
+                    {savingTheme && <Loader2 className="h-3 w-3 animate-spin" />}
+                    Save as theme
+                  </button>
+                </div>
+                {saveThemeMsg && (
+                  <p
+                    className={`text-[11px] ${
+                      saveThemeMsg.type === 'success' ? 'text-emerald-700' : 'text-red-600'
+                    }`}
+                  >
+                    {saveThemeMsg.text}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {Boolean(spec.includeFooter) && (() => {
+        const footerBase = getFooterBaseFields();
+        const customFooter = {
+          ...footerBase,
+          ...currentFooterConfig.custom,
+          socialLinks: {
+            ...emptySocialLinks(),
+            ...(footerBase.socialLinks || {}),
+            ...(currentFooterConfig.custom.socialLinks || {}),
+          },
+        };
+        const footerStyleVal: EmailThemeFooterStyle =
+          customFooter.footerStyle && customFooter.footerStyle !== 'hidden'
+            ? customFooter.footerStyle
+            : 'beige';
+        return (
+          <div className="space-y-3 rounded-lg border border-slate-200 bg-white p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-700">Card Footer</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => updateFooterConfig({ ...currentFooterConfig, mode: 'default' })}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                    currentFooterConfig.mode === 'default'
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  Default footer
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateFooterConfig({
+                      mode: 'custom',
+                      custom:
+                        Object.keys(currentFooterConfig.custom).length > 0
+                          ? { ...footerBase, ...currentFooterConfig.custom }
+                          : footerBase,
+                    })
+                  }
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                    currentFooterConfig.mode === 'custom'
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  Customise
+                </button>
+              </div>
+            </div>
+
+            {currentFooterConfig.mode === 'default' ? (
+              <p className="text-[11px] text-slate-500">
+                Uses the selected theme&apos;s footer (warm beige if the theme hides its footer).
+              </p>
+            ) : (
+              <div className="space-y-2.5 border-t border-slate-100 pt-2.5">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <label className="space-y-1 text-[11px] text-slate-600">
+                    <span>Footer style</span>
+                    <select
+                      value={footerStyleVal}
+                      onChange={(e) =>
+                        updateCustomFooter('footerStyle', e.target.value as EmailThemeFooterStyle)
+                      }
+                      className="w-full rounded border border-slate-200 bg-white px-1.5 py-1 text-xs"
+                    >
+                      <option value="light">Light</option>
+                      <option value="match_header">Match Header</option>
+                      <option value="beige">Warm Beige</option>
+                    </select>
+                  </label>
+
+                  <label className="space-y-1 text-[11px] text-slate-600">
+                    <span>Background</span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="color"
+                        value={customFooter.footerBg || '#F3EFE9'}
+                        onChange={(e) => updateCustomFooter('footerBg', e.target.value)}
+                        className="h-7 w-8 shrink-0 cursor-pointer rounded border border-slate-200"
+                      />
+                      <input
+                        type="text"
+                        value={customFooter.footerBg || '#F3EFE9'}
+                        onChange={(e) => updateCustomFooter('footerBg', e.target.value)}
+                        className="min-w-0 flex-1 rounded border border-slate-200 px-1.5 py-1 font-mono text-[11px]"
+                      />
+                    </div>
+                  </label>
+
+                  <label className="space-y-1 text-[11px] text-slate-600">
+                    <span>Text color</span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="color"
+                        value={customFooter.footerTextColor || '#5C5346'}
+                        onChange={(e) => updateCustomFooter('footerTextColor', e.target.value)}
+                        className="h-7 w-8 shrink-0 cursor-pointer rounded border border-slate-200"
+                      />
+                      <input
+                        type="text"
+                        value={customFooter.footerTextColor || '#5C5346'}
+                        onChange={(e) => updateCustomFooter('footerTextColor', e.target.value)}
+                        className="min-w-0 flex-1 rounded border border-slate-200 px-1.5 py-1 font-mono text-[11px]"
+                      />
+                    </div>
+                  </label>
+                </div>
+
+                {/* Footer image picker */}
+                <div className="flex items-center justify-between gap-2 rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px]">
+                  <span className="truncate text-slate-600">
+                    Footer image: {customFooter.footerImageId ? customFooter.footerImageId : 'None'}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowFooterImagePicker((v) => !v)}
+                      className="rounded border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      {showFooterImagePicker ? 'Close' : 'Pick'}
+                    </button>
+                    {customFooter.footerImageId && (
+                      <button
+                        type="button"
+                        onClick={() => updateCustomFooter('footerImageId', '')}
+                        className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-red-600 hover:bg-red-50"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {showFooterImagePicker && (
+                  <div className="rounded-md border border-slate-200 bg-slate-50 p-2">
+                    <EmailImageLibrary
+                      compact
+                      kind="footer"
+                      selectedId={customFooter.footerImageId}
+                      onSelect={(img) => {
+                        updateCustomFooter('footerImageId', img.id);
+                        setShowFooterImagePicker(false);
+                      }}
+                    />
+                  </div>
+                )}
+
+                <textarea
+                  rows={2}
+                  value={customFooter.footerText || ''}
+                  onChange={(e) => updateCustomFooter('footerText', e.target.value)}
+                  placeholder="Footer note (leave blank to clear)"
+                  className="w-full rounded border border-slate-200 px-2 py-1 text-xs"
+                />
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    value={customFooter.copyrightLine || ''}
+                    onChange={(e) => updateCustomFooter('copyrightLine', e.target.value)}
+                    placeholder="Copyright line (leave blank to clear)"
+                    className="w-full rounded border border-slate-200 px-2 py-1 text-xs"
+                  />
+                  <input
+                    type="text"
+                    value={customFooter.postalAddress || ''}
+                    onChange={(e) => updateCustomFooter('postalAddress', e.target.value)}
+                    placeholder="Postal address (leave blank to clear)"
+                    className="w-full rounded border border-slate-200 px-2 py-1 text-xs"
+                  />
+                </div>
+
+                <input
+                  type="url"
+                  value={customFooter.mapUrl || ''}
+                  onChange={(e) => updateCustomFooter('mapUrl', e.target.value)}
+                  placeholder="Map link URL (https://..., leave blank to clear)"
+                  className="w-full rounded border border-slate-200 px-2 py-1 text-xs"
+                />
+
+                <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(customFooter.showSocialIcons)}
+                    onChange={(e) => updateCustomFooter('showSocialIcons', e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-sky-600"
+                  />
+                  <span>Show social links</span>
+                </label>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {SOCIAL_LINK_FIELDS.map(({ key, label, placeholder }) => (
+                    <label key={key} className="space-y-0.5 text-[11px] text-slate-600">
+                      <span>{label}</span>
+                      <input
+                        type="url"
+                        value={customFooter.socialLinks?.[key] || ''}
+                        onChange={(e) => updateCustomFooterSocial(key, e.target.value)}
+                        placeholder={placeholder}
+                        className="w-full rounded border border-slate-200 px-2 py-1 text-xs"
+                      />
+                    </label>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2">
+                  <input
+                    type="text"
+                    value={saveThemeName}
+                    onChange={(e) => setSaveThemeName(e.target.value)}
+                    placeholder="New theme name..."
+                    className="min-w-[160px] flex-1 rounded border border-slate-200 px-2 py-1 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingTheme}
+                    onClick={handleSaveAsTheme}
                     className="inline-flex items-center gap-1 rounded border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
                   >
                     {savingTheme && <Loader2 className="h-3 w-3 animate-spin" />}

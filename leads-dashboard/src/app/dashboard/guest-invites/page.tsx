@@ -44,8 +44,11 @@ import { applyMailMerge, findUnknownPlaceholders, htmlToPlainText, isValidEmail,
 import { SAFE_EMAIL_FONT_STACKS, type EmailTheme, type EmailThemeFooterStyle, type EmailThemeHeaderStyle } from '@/lib/email-themes';
 import {
   GreetingCardComposer,
+  buildCardFooterOverrides,
   buildCardHeaderOverrides,
+  getDefaultCardFooterConfig,
   getDefaultCardHeaderConfig,
+  type CardFooterConfig,
   type CardHeaderConfig,
 } from '@/components/greeting-card-composer';
 
@@ -82,6 +85,7 @@ interface MailMergeDraft {
   selectedThemeId?: string;
   themeOverrides?: Partial<EmailTheme>;
   cardHeaderConfig?: CardHeaderConfig;
+  cardFooterConfig?: CardFooterConfig;
   savedAt: number;
 }
 
@@ -148,15 +152,14 @@ export default function GuestInvitesPage() {
   const [cardHeaderConfig, setCardHeaderConfig] = useState<CardHeaderConfig>(() =>
     getDefaultCardHeaderConfig()
   );
+  const [cardFooterConfig, setCardFooterConfig] = useState<CardFooterConfig>(() =>
+    getDefaultCardFooterConfig()
+  );
 
   const buildEffectiveCardOverrides = (includeFooter: boolean): Partial<EmailTheme> => ({
     ...themeOverrides,
     ...buildCardHeaderOverrides(cardHeaderConfig),
-    footerStyle: includeFooter
-      ? themeOverrides.footerStyle && themeOverrides.footerStyle !== 'hidden'
-        ? themeOverrides.footerStyle
-        : 'beige'
-      : 'hidden',
+    ...buildCardFooterOverrides(includeFooter, cardFooterConfig, themeOverrides.footerStyle),
     showAutomatedNotice: false,
     showOwnershipLine: false,
   });
@@ -223,6 +226,15 @@ export default function GuestInvitesPage() {
                 : base.custom,
           });
         }
+        if (parsed.cardFooterConfig && typeof parsed.cardFooterConfig === 'object') {
+          setCardFooterConfig({
+            mode: parsed.cardFooterConfig.mode === 'custom' ? 'custom' : 'default',
+            custom:
+              parsed.cardFooterConfig.custom && typeof parsed.cardFooterConfig.custom === 'object'
+                ? parsed.cardFooterConfig.custom
+                : {},
+          });
+        }
         if (typeof parsed.savedAt === 'number') setDraftSavedAt(parsed.savedAt);
         setHasSavedDraft(true);
       }
@@ -274,6 +286,7 @@ export default function GuestInvitesPage() {
           selectedThemeId,
           themeOverrides,
           cardHeaderConfig,
+          cardFooterConfig,
           savedAt: now,
         };
         localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
@@ -301,6 +314,7 @@ export default function GuestInvitesPage() {
     selectedThemeId,
     themeOverrides,
     cardHeaderConfig,
+    cardFooterConfig,
     hasSavedDraft,
   ]);
 
@@ -327,6 +341,7 @@ export default function GuestInvitesPage() {
     setCardSpec(undefined);
     setAppliedCard(null);
     setCardHeaderConfig(getDefaultCardHeaderConfig());
+    setCardFooterConfig(getDefaultCardFooterConfig());
     setAttachments([]);
     setAttachmentError('');
     setHasSavedDraft(false);
@@ -920,22 +935,24 @@ export default function GuestInvitesPage() {
                           </select>
                         </label>
                       )}
-                      <label className="space-y-1">
-                        <span className="text-theme-text-secondary">Footer style</span>
-                        <select
-                          value={themeOverrides.footerStyle ?? ''}
-                          onChange={(e) =>
-                            updateOverride('footerStyle', (e.target.value || undefined) as EmailThemeFooterStyle | undefined)
-                          }
-                          className="w-full rounded-lg border border-theme-card-border bg-theme-background/60 px-2 py-1 text-[11px] text-theme-text-primary"
-                        >
-                          <option value="">Theme default</option>
-                          <option value="light">Light</option>
-                          <option value="match_header">Match header</option>
-                          <option value="beige">Beige</option>
-                          <option value="hidden">Hidden</option>
-                        </select>
-                      </label>
+                      {!isCardMode && (
+                        <label className="space-y-1">
+                          <span className="text-theme-text-secondary">Footer style</span>
+                          <select
+                            value={themeOverrides.footerStyle ?? ''}
+                            onChange={(e) =>
+                              updateOverride('footerStyle', (e.target.value || undefined) as EmailThemeFooterStyle | undefined)
+                            }
+                            className="w-full rounded-lg border border-theme-card-border bg-theme-background/60 px-2 py-1 text-[11px] text-theme-text-primary"
+                          >
+                            <option value="">Theme default</option>
+                            <option value="light">Light</option>
+                            <option value="match_header">Match header</option>
+                            <option value="beige">Beige</option>
+                            <option value="hidden">Hidden</option>
+                          </select>
+                        </label>
+                      )}
                       <label className="space-y-1">
                         <span className="text-theme-text-secondary">Title bar color</span>
                         <input
@@ -1143,9 +1160,16 @@ export default function GuestInvitesPage() {
                     <GreetingCardComposer
                       compact
                       value={cardSpec}
-                      onChange={setCardSpec}
+                      onChange={(nextSpec) => {
+                        setCardSpec(nextSpec);
+                        setAppliedCard((prev) =>
+                          prev ? { ...prev, includeFooter: Boolean(nextSpec.includeFooter) } : prev
+                        );
+                      }}
                       headerConfig={cardHeaderConfig}
                       onHeaderConfigChange={setCardHeaderConfig}
+                      footerConfig={cardFooterConfig}
+                      onFooterConfigChange={setCardFooterConfig}
                       baseThemeForSave={themes.find((t) => t.id === selectedThemeId)}
                       onThemeSaved={() => refreshThemes()}
                       onApply={(res) => {
