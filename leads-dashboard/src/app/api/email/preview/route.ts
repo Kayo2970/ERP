@@ -25,6 +25,7 @@ export async function POST(request: Request) {
       subject,
       bodyText,
       bodyHtml,
+      bodyIsHtml: body.bodyIsHtml === true,
       category,
       badgeText: typeof body.badgeText === 'string' ? body.badgeText.slice(0, 80) : undefined,
       badgeColor: typeof body.badgeColor === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(body.badgeColor) ? body.badgeColor : undefined,

@@ -9,6 +9,7 @@ import { gateEventPassAction } from '@/lib/approval-gate';
 import { submitPassApproval } from '@/lib/event-pass-approvals';
 import { cleanBackgroundChoice } from '@/lib/email-background';
 import { getAppBaseUrl } from '@/lib/app-url';
+import { htmlToPlainText } from '@/lib/mail-merge';
 
 /**
  * Client-supplied attachments arrive as base64 (JSON has no Buffer type) —
@@ -55,9 +56,18 @@ export async function POST(request: Request) {
       attachments: rawAttachments,
       passSerial,
       background: rawBackground,
+      bodyIsHtml,
+      sendAt,
+      unsubscribeFooter,
     } = body;
     let bodyHtml = bodyHtmlIn;
     const background = cleanBackgroundChoice(rawBackground);
+    const bodyIsHtmlFlag = bodyIsHtml === true;
+    const sendAtIso = typeof sendAt === 'string' && sendAt.trim() ? sendAt.trim() : undefined;
+    if (sendAtIso && Number.isNaN(Date.parse(sendAtIso))) {
+      return NextResponse.json({ error: 'Invalid sendAt ISO timestamp' }, { status: 400 });
+    }
+    const unsubscribeFooterFlag = typeof unsubscribeFooter === 'boolean' ? unsubscribeFooter : undefined;
 
     const attachments = decodeAttachments(rawAttachments) || [];
 
@@ -98,7 +108,7 @@ export async function POST(request: Request) {
     }
     const emailTo = recipientEmail || to;
     const finalSubject = subject;
-    const textContent = bodyText || rawBody || content;
+    const textContent = bodyText || rawBody || content || (bodyIsHtmlFlag && typeof bodyHtml === 'string' ? htmlToPlainText(bodyHtml) : '');
 
     if (!finalSubject || !textContent) {
       return NextResponse.json({ error: 'Subject and email content are required' }, { status: 400 });
@@ -119,6 +129,9 @@ export async function POST(request: Request) {
         category: category || (category === 'EVENT_INVITATION' || category === 'EVENT_PASS' ? category : 'DIRECT_MESSAGE'),
         attachments: attachments.length > 0 ? attachments : undefined,
         background,
+        ...(bodyIsHtmlFlag ? { bodyIsHtml: true } : {}),
+        ...(sendAtIso ? { sendAt: sendAtIso } : {}),
+        ...(unsubscribeFooterFlag !== undefined ? { unsubscribeFooter: unsubscribeFooterFlag } : {}),
       });
       return NextResponse.json({ count: 1, dispatched: [log] });
     }
@@ -140,14 +153,17 @@ export async function POST(request: Request) {
     for (const email of recipientEmails) {
       const log = await dispatchEmail({
         to: email,
-        subject,
-        bodyText,
+        subject: finalSubject,
+        bodyText: textContent,
         bodyHtml,
         badgeText,
         badgeColor,
         category: category || 'ANNOUNCEMENT',
         attachments: attachments.length > 0 ? attachments : undefined,
         background,
+        ...(bodyIsHtmlFlag ? { bodyIsHtml: true } : {}),
+        ...(sendAtIso ? { sendAt: sendAtIso } : {}),
+        ...(unsubscribeFooterFlag !== undefined ? { unsubscribeFooter: unsubscribeFooterFlag } : {}),
       });
       dispatchedLogs.push(log);
     }

@@ -6,6 +6,7 @@ import { saveBase64File, readStoredFile, deleteStoredFilesForRecord } from './fi
 import { DirectSendTransport } from './direct-smtp-transport';
 import { getAppBaseUrl } from './app-url';
 import { applyEmailBackground, resolveEmailBackgroundUrl, type EmailBackgroundChoice, type EmailBackgroundSetting } from './email-background';
+import { sanitizeEditorHtml } from './mail-merge';
 import { CAPABILITY_CATALOG, MODULE_CATALOG } from './permissions';
 
 // Referenced as cid:leads-logo in wrapInMasterEmailTemplate — attach this
@@ -48,6 +49,7 @@ export interface EmailLog {
   status: 'SENT' | 'FAILED' | 'BUFFERED' | 'CANCELLED';
   sentAt: string;
   bufferedUntil?: string; // ISO timestamp when the 10-minute quiet buffer elapses
+  unsubscribeFooter?: boolean;
   attachmentsMeta?: Array<{ filename: string; contentType?: string; cid?: string }>;
   /** Storage keys of the attachment files held while the email waits in the buffer (deleted once it is sent or cancelled). */
   attachmentKeys?: string[];
@@ -78,6 +80,12 @@ export interface SendEmailPayload {
   // in data/uploads and re-storing it on every log entry would duplicate it.
   attachments?: Array<{ filename: string; content: Buffer; contentType?: string; cid?: string }>;
   immediate?: boolean; // if true, bypasses the 10-minute quiet buffer (e.g. for urgent security OTPs or manual flush)
+  /** When true, bodyText/bodyHtml is treated as HTML (fragment wrapped in master template, or full <html> passed through untouched). */
+  bodyIsHtml?: boolean;
+  /** Optional ISO timestamp for scheduled send via the buffered email queue. */
+  sendAt?: string;
+  /** When true, includes List-Unsubscribe header + clean unsubscribe footer regardless of category. */
+  unsubscribeFooter?: boolean;
 }
 
 export interface EmailSettings {
@@ -511,13 +519,15 @@ export async function sweepExpiredBufferedEmails(): Promise<number> {
           console.error(`[email-service] Failed to dispatch matured buffered email ${item.id}:`, err);
         });
       } else if (!bufferedEmails.has(item.id)) {
-        // Re-arm timer if missing in memory (e.g. after server boot)
-        const timer = setTimeout(() => {
-          sendBufferedEmailNow(item.id).catch(err => {
-            console.error(`[email-service] Failed to dispatch scheduled buffered email ${item.id}:`, err);
-          });
-        }, remainingMs);
-        if (timer.unref) timer.unref();
+        // Re-arm timer if missing in memory (e.g. after server boot); skip >24.8d so 32-bit setTimeout never overflows
+        const timer = remainingMs <= 2_147_483_647
+          ? setTimeout(() => {
+              sendBufferedEmailNow(item.id).catch(err => {
+                console.error(`[email-service] Failed to dispatch scheduled buffered email ${item.id}:`, err);
+              });
+            }, remainingMs)
+          : null;
+        if (timer?.unref) timer.unref();
 
         bufferedEmails.set(item.id, {
           id: item.id,
@@ -527,6 +537,7 @@ export async function sweepExpiredBufferedEmails(): Promise<number> {
             bodyText: item.bodyText,
             bodyHtml: item.bodyHtml,
             category: item.category,
+            unsubscribeFooter: item.unsubscribeFooter,
           },
           queuedAt: item.sentAt || new Date().toISOString(),
           bufferedUntil: item.bufferedUntil || new Date(now + remainingMs).toISOString(),
@@ -567,6 +578,7 @@ async function executeSmtpSend(payload: SendEmailPayload): Promise<{
     const messageId = `<${Date.now()}.${Math.random().toString(36).substring(2, 9)}@${domain}>`;
 
     const isBulkCategory = payload.category === 'ANNOUNCEMENT' || payload.category === 'EVENT_ROSTER' || payload.category === 'GUEST_INVITE' || payload.category === 'CERTIFICATE';
+    const includeUnsubscribe = payload.unsubscribeFooter === true || (payload.unsubscribeFooter !== false && isBulkCategory);
     const unsubscribeAddress = settings.replyTo || settings.fromEmail;
     const headers: Record<string, string> = {
       'Auto-Submitted': 'auto-generated',
@@ -576,12 +588,12 @@ async function executeSmtpSend(payload: SendEmailPayload): Promise<{
       'X-Priority': '3',
       'Importance': 'normal',
     };
-    if (isBulkCategory && unsubscribeAddress) {
+    if (includeUnsubscribe && unsubscribeAddress) {
       headers['List-Unsubscribe'] = `<mailto:${unsubscribeAddress}?subject=Unsubscribe>`;
       headers['List-Unsubscribe-Post'] = 'List-Unsubscribe=One-Click';
     }
 
-    if (isBulkCategory && unsubscribeAddress) {
+    if (includeUnsubscribe && unsubscribeAddress) {
       const unsubscribeMailto = `mailto:${unsubscribeAddress}?subject=Unsubscribe`;
       const unsubscribeHtml = `<div style="text-align:center;padding:12px 20px 4px;font-size:10px;color:#94a3b8;">Don't want these emails? <a href="${unsubscribeMailto}" style="color:#0284c7;">Unsubscribe</a>.</div>`;
       finalBodyHtml = finalBodyHtml.includes('</body>')
@@ -657,6 +669,21 @@ export async function buildEmailHtml(payload: SendEmailPayload): Promise<string>
     else if (payload.category === 'GROUP_POLICY_GRANT') badgeTextToUse = 'Special Access Granted';
     else if (payload.category === 'CERTIFICATE') badgeTextToUse = 'Certificate of Participation';
     else badgeTextToUse = undefined;
+  }
+
+  if (payload.bodyIsHtml) {
+    const rawHtml = payload.bodyHtml ?? payload.bodyText ?? '';
+    if (/^\s*(?:<!doctype\s+html|<html\b)/i.test(rawHtml)) {
+      return withBackground(rawHtml, payload);
+    }
+    const wrappedHtml = wrapInMasterEmailTemplate({
+      pageTitle: payload.subject,
+      headerTitle: payload.subject,
+      badgeText: badgeTextToUse,
+      badgeColor: payload.badgeColor,
+      bodyContentHtml: `<div style="font-size: 14px; line-height: 1.65; color: #1e293b;">${sanitizeEditorHtml(rawHtml)}</div>`,
+    });
+    return withBackground(wrappedHtml, payload);
   }
 
   const defaultFormattedHtml = wrapInMasterEmailTemplate({
@@ -773,6 +800,7 @@ export async function sendBufferedEmailNow(id: string): Promise<EmailLog | null>
       bodyText: target.bodyText,
       bodyHtml: target.bodyHtml,
       category: target.category,
+      unsubscribeFooter: target.unsubscribeFooter,
     };
     // This process may not be the one that queued the email (or may have restarted): restore its files from disk.
     if (!payloadToSend.attachments?.length && target.attachmentKeys?.length) {
@@ -915,15 +943,19 @@ export async function getBufferedEmails(): Promise<Array<{
 export async function dispatchEmail(payload: SendEmailPayload): Promise<EmailLog> {
   await restoreBufferedQueue();
 
-  // If immediate flag is true OR it's a 5-min security OTP, send immediately via SMTP
-  if (payload.immediate || payload.category === 'AUTH_OTP') {
+  const parsedSendAt = payload.sendAt ? Date.parse(payload.sendAt) : NaN;
+  const hasValidSendAt = Number.isFinite(parsedSendAt);
+
+  // If immediate flag is true, it's a 5-min security OTP, or a scheduled sendAt is already due, send immediately via SMTP
+  if (payload.immediate || payload.category === 'AUTH_OTP' || (hasValidSendAt && parsedSendAt <= Date.now())) {
     return sendImmediateEmail(payload);
   }
 
-  // Otherwise, all emails go through the 10-minute quiet buffer!
+  // Otherwise, route through the quiet buffer (10 minutes by default, or until scheduled sendAt)
   const id = `email-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   const queuedAt = new Date().toISOString();
-  const bufferedUntil = new Date(Date.now() + BUFFER_DELAY_MS).toISOString();
+  const delayMs = hasValidSendAt ? parsedSendAt - Date.now() : BUFFER_DELAY_MS;
+  const bufferedUntil = new Date(Date.now() + delayMs).toISOString();
 
   const finalBodyHtml = await buildEmailHtml(payload);
   const finalBodyText = payload.bodyText;
@@ -938,6 +970,7 @@ export async function dispatchEmail(payload: SendEmailPayload): Promise<EmailLog
     status: 'BUFFERED',
     sentAt: queuedAt,
     bufferedUntil,
+    ...(payload.unsubscribeFooter !== undefined ? { unsubscribeFooter: payload.unsubscribeFooter } : {}),
     attachmentsMeta: payload.attachments?.map(a => ({ filename: a.filename, contentType: a.contentType, ...(a.cid ? { cid: a.cid } : {}) })),
   };
   const persisted = await persistAttachments(payload);
@@ -952,11 +985,13 @@ export async function dispatchEmail(payload: SendEmailPayload): Promise<EmailLog
     console.error('[email-service] Failed to persist buffered email to database:', err);
   }
 
-  const timer = setTimeout(() => {
-    sendBufferedEmailNow(id).catch(err => {
-      console.error(`[email-service] Error sending buffered email ${id}:`, err);
-    });
-  }, BUFFER_DELAY_MS);
+  const timer = delayMs <= 2_147_483_647
+    ? setTimeout(() => {
+        sendBufferedEmailNow(id).catch(err => {
+          console.error(`[email-service] Error sending buffered email ${id}:`, err);
+        });
+      }, delayMs)
+    : null;
 
   bufferedEmails.set(id, {
     id,
