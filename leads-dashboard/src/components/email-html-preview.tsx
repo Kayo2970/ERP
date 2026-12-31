@@ -21,6 +21,7 @@ export function EmailHtmlPreview({
   subject = '',
   bodyText = '',
   bodyHtml,
+  bodyIsHtml,
   category = 'DIRECT_MESSAGE',
   badgeText,
   badgeColor,
@@ -32,6 +33,7 @@ export function EmailHtmlPreview({
   subject?: string;
   bodyText?: string;
   bodyHtml?: string;
+  bodyIsHtml?: boolean;
   category?: string;
   badgeText?: string;
   badgeColor?: string;
@@ -52,7 +54,7 @@ export function EmailHtmlPreview({
         const res = await fetch('/api/email/preview', {
           method: 'POST',
           headers: authHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ subject, bodyText, bodyHtml, category, badgeText, badgeColor, background }),
+          body: JSON.stringify({ subject, bodyText, bodyHtml, bodyIsHtml, category, badgeText, badgeColor, background }),
         });
         const data = await res.json().catch(() => ({}));
         if (!cancelled) setHtml(res.ok && typeof data.html === 'string' ? data.html : '');
@@ -65,7 +67,7 @@ export function EmailHtmlPreview({
     return () => { cancelled = true; clearTimeout(t); };
     // `background` is tracked through bgKey so an inline object doesn't re-fire the effect on every render
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subject, bodyText, bodyHtml, category, badgeText, badgeColor, bgKey]);
+  }, [subject, bodyText, bodyHtml, bodyIsHtml, category, badgeText, badgeColor, bgKey]);
 
   const shown = html || bodyHtml || '';
   return (

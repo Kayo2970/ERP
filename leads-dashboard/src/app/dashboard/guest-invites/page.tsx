@@ -1,26 +1,32 @@
 'use client';
 
 import { beginTask } from '@/lib/background-tasks';
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Send,
-  UserPlus,
-  X,
-  Users,
-  Mail,
-  CheckCircle2,
   AlertCircle,
-  Trash2,
-  ClipboardList,
-  ShieldAlert,
-  Eye,
-  Code2,
-  Loader2,
+  AlertTriangle,
   BookUser,
-  Search,
+  CheckCircle2,
   CheckSquare,
-  Square,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Code2,
+  Eye,
+  FileText,
+  Loader2,
+  Mail,
+  Monitor,
   Paperclip,
+  RotateCcw,
+  Search,
+  Send,
+  ShieldAlert,
+  Smartphone,
+  Square,
+  Type,
+  Users,
+  X,
 } from 'lucide-react';
 import { logAuditEvent, getGuests, getMembers, Guest as DirectoryGuest, Member, authHeaders } from '@/lib/local-data';
 import { canManageGuestInvites } from '@/lib/permissions';
@@ -28,51 +34,85 @@ import { EmptyState } from '@/components/ui/empty-state';
 import { EmailHtmlPreview } from '@/components/email-html-preview';
 import { EmailBackgroundPicker, DEFAULT_BACKGROUND_PICK, backgroundChoiceFor, type EmailBackgroundPick } from '@/components/email-background-picker';
 import { ComposedAttachment, filesToAttachments, formatBytes, buildAttachmentNoticeLine, MAX_TOTAL_ATTACHMENT_BYTES } from '@/lib/email-attachments';
+import { MailMergeGrid } from '@/components/mail-merge-grid';
+import { MailMergeRichEditor, type MailMergeRichEditorHandle } from '@/components/mail-merge-rich-editor';
+import { applyMailMerge, findUnknownPlaceholders, htmlToPlainText, isValidEmail, plainTextToHtml } from '@/lib/mail-merge';
 
-interface Guest {
-  id: string;
-  name: string;
-  email: string;
-}
+type ComposeMode = 'rich' | 'plain' | 'html';
+type PreviewRenderMode = 'rendered' | 'plaintext';
+type PreviewViewport = 'desktop' | 'mobile';
+type SendMode = 'now' | 'later';
 
-/** Replaces @name or {{name}} (and @email or {{email}}) with the guest's actual details. */
-function applyMailMerge(template: string, guestName: string, guestEmail: string = ''): string {
-  return template
-    .replace(/\{\{\s*name\s*\}\}/gi, guestName)
-    .replace(/@name\b/gi, guestName)
-    .replace(/\{\{\s*email\s*\}\}/gi, guestEmail)
-    .replace(/@email\b/gi, guestEmail);
+const DRAFT_STORAGE_KEY = 'erp:mail-merge-draft:v1';
+const DEFAULT_COLUMNS = ['name', 'email'];
+const makeBlankRow = (cols: string[]) => Object.fromEntries(cols.map((c) => [c, '']));
+
+interface MailMergeDraft {
+  columns: string[];
+  rows: Record<string, string>[];
+  subject: string;
+  body: string;
+  composeMode: ComposeMode;
+  badgeOption: string;
+  customBadgeText: string;
+  bgPick: EmailBackgroundPick;
+  sendMode: SendMode;
+  sendAt: string;
+  unsubscribeFooter: boolean;
+  savedAt: number;
 }
 
 export default function GuestInvitesPage() {
   const [user, setUser] = useState<any>(null);
   const [userHydrated, setUserHydrated] = useState(false);
 
-  const [guests, setGuests] = useState<Guest[]>([]);
-  const [guestName, setGuestName] = useState('');
-  const [guestEmail, setGuestEmail] = useState('');
-  const [pasteText, setPasteText] = useState('');
+  const [columns, setColumns] = useState<string[]>(DEFAULT_COLUMNS);
+  const [rows, setRows] = useState<Record<string, string>[]>([makeBlankRow(DEFAULT_COLUMNS)]);
 
   const [subject, setSubject] = useState('');
-  const [bodyText, setBodyText] = useState('');
-  const [previewMode, setPreviewMode] = useState<'edit' | 'preview'>('edit');
+  const [body, setBody] = useState('');
+  const [composeMode, setComposeMode] = useState<ComposeMode>('rich');
+  const [viewTab, setViewTab] = useState<'edit' | 'preview'>('edit');
+
+  // Preview controls
+  const [previewIndex, setPreviewIndex] = useState(0);
+  const [previewRenderMode, setPreviewRenderMode] = useState<PreviewRenderMode>('rendered');
+  const [previewViewport, setPreviewViewport] = useState<PreviewViewport>('desktop');
+
+  // Sending options & confirmation
+  const [sendMode, setSendMode] = useState<SendMode>('now');
+  const [sendAt, setSendAt] = useState('');
+  const [unsubscribeFooter, setUnsubscribeFooter] = useState(false);
+  const [isConfirmOpen, setIsConfirmOpen] = useState(false);
 
   const [isSending, setIsSending] = useState(false);
   const [sendProgress, setSendProgress] = useState({ sent: 0, failed: 0, total: 0 });
   const [resultMsg, setResultMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Guest Directory / Members Directory picker — lets a Centre Head add
-  // people already on file instead of retyping their name/email by hand
-  // each time. Two sources share one modal: external guest-directory
-  // contacts, and internal LEADS members. Selections are keyed with a
-  // "guests:"/"members:" prefix so switching tabs never loses a pick made
-  // on the other one.
+  // Draft state
+  const [hasSavedDraft, setHasSavedDraft] = useState(false);
+  const [draftSavedAt, setDraftSavedAt] = useState<number | null>(null);
+  const draftLoadedRef = useRef(false);
+
+  const subjectInputRef = useRef<HTMLInputElement>(null);
+  const bodyTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const richEditorRef = useRef<MailMergeRichEditorHandle>(null);
+
+  // Guest Directory / Members Directory picker
   const [directoryGuests, setDirectoryGuests] = useState<DirectoryGuest[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
   const [isPickerOpen, setIsPickerOpen] = useState(false);
   const [pickerTab, setPickerTab] = useState<'guests' | 'members'>('guests');
   const [pickerSearch, setPickerSearch] = useState('');
   const [pickerSelectedIds, setPickerSelectedIds] = useState<Set<string>>(new Set());
+
+  const [badgeOption, setBadgeOption] = useState<string>('NONE');
+  const [customBadgeText, setCustomBadgeText] = useState<string>('');
+  const [bgPick, setBgPick] = useState<EmailBackgroundPick>(DEFAULT_BACKGROUND_PICK);
+
+  const [attachments, setAttachments] = useState<ComposedAttachment[]>([]);
+  const [isProcessingAttachments, setIsProcessingAttachments] = useState(false);
+  const [attachmentError, setAttachmentError] = useState('');
 
   useEffect(() => {
     const savedUser = localStorage.getItem('user');
@@ -84,6 +124,33 @@ export default function GuestInvitesPage() {
       }
     }
     setUserHydrated(true);
+
+    // Restore mail-merge draft if present
+    try {
+      const rawDraft = localStorage.getItem(DRAFT_STORAGE_KEY);
+      if (rawDraft) {
+        const parsed = JSON.parse(rawDraft) as Partial<MailMergeDraft>;
+        if (Array.isArray(parsed.columns) && parsed.columns.length > 0) setColumns(parsed.columns);
+        if (Array.isArray(parsed.rows) && parsed.rows.length > 0) setRows(parsed.rows);
+        if (typeof parsed.subject === 'string') setSubject(parsed.subject);
+        if (typeof parsed.body === 'string') setBody(parsed.body);
+        if (parsed.composeMode === 'rich' || parsed.composeMode === 'plain' || parsed.composeMode === 'html') {
+          setComposeMode(parsed.composeMode);
+        }
+        if (typeof parsed.badgeOption === 'string') setBadgeOption(parsed.badgeOption);
+        if (typeof parsed.customBadgeText === 'string') setCustomBadgeText(parsed.customBadgeText);
+        if (parsed.bgPick) setBgPick(parsed.bgPick);
+        if (parsed.sendMode === 'now' || parsed.sendMode === 'later') setSendMode(parsed.sendMode);
+        if (typeof parsed.sendAt === 'string') setSendAt(parsed.sendAt);
+        if (typeof parsed.unsubscribeFooter === 'boolean') setUnsubscribeFooter(parsed.unsubscribeFooter);
+        if (typeof parsed.savedAt === 'number') setDraftSavedAt(parsed.savedAt);
+        setHasSavedDraft(true);
+      }
+    } catch (e) {
+      console.error('Failed to restore mail merge draft:', e);
+    } finally {
+      draftLoadedRef.current = true;
+    }
 
     const refreshDirectory = () => {
       setDirectoryGuests(getGuests());
@@ -98,61 +165,104 @@ export default function GuestInvitesPage() {
     };
   }, []);
 
-  const isValidEmail = (email: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+  // Auto-save draft to localStorage (debounced)
+  useEffect(() => {
+    if (!draftLoadedRef.current) return;
+    const hasContent =
+      subject.trim() !== '' ||
+      body.trim() !== '' ||
+      rows.some((r) => columns.some((c) => (r[c] ?? '').trim() !== ''));
 
-  const handleAddGuest = (e: React.FormEvent) => {
-    e.preventDefault();
-    const name = guestName.trim();
-    const email = guestEmail.trim().toLowerCase();
-    if (!name || !isValidEmail(email)) return;
-    if (guests.some(g => g.email === email)) {
-      setResultMsg({ type: 'error', text: `${email} is already in the guest list.` });
-      return;
+    const timer = setTimeout(() => {
+      if (!hasContent && !hasSavedDraft) return;
+      try {
+        const now = Date.now();
+        const draft: MailMergeDraft = {
+          columns,
+          rows,
+          subject,
+          body,
+          composeMode,
+          badgeOption,
+          customBadgeText,
+          bgPick,
+          sendMode,
+          sendAt,
+          unsubscribeFooter,
+          savedAt: now,
+        };
+        localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
+        setHasSavedDraft(true);
+        setDraftSavedAt(now);
+      } catch (e) {
+        console.error('Failed to save mail merge draft:', e);
+      }
+    }, 400);
+
+    return () => clearTimeout(timer);
+  }, [
+    columns,
+    rows,
+    subject,
+    body,
+    composeMode,
+    badgeOption,
+    customBadgeText,
+    bgPick,
+    sendMode,
+    sendAt,
+    unsubscribeFooter,
+    hasSavedDraft,
+  ]);
+
+  const handleDiscardDraft = () => {
+    try {
+      localStorage.removeItem(DRAFT_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
     }
-    setGuests(prev => [...prev, { id: `guest_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, name, email }]);
-    setGuestName('');
-    setGuestEmail('');
+    setColumns(DEFAULT_COLUMNS);
+    setRows([makeBlankRow(DEFAULT_COLUMNS)]);
+    setSubject('');
+    setBody('');
+    setComposeMode('rich');
+    setBadgeOption('NONE');
+    setCustomBadgeText('');
+    setBgPick(DEFAULT_BACKGROUND_PICK);
+    setSendMode('now');
+    setSendAt('');
+    setUnsubscribeFooter(false);
+    setAttachments([]);
+    setAttachmentError('');
+    setHasSavedDraft(false);
+    setDraftSavedAt(null);
+    setResultMsg({ type: 'success', text: 'Draft discarded.' });
   };
 
-  const handleBulkPaste = () => {
-    const lines = pasteText.split('\n').map(l => l.trim()).filter(Boolean);
-    const existingEmails = new Set(guests.map(g => g.email));
-    const added: Guest[] = [];
-    let skipped = 0;
+  const validRecipients = useMemo(
+    () => rows.filter((r) => isValidEmail(r.email ?? '')),
+    [rows]
+  );
 
-    for (const line of lines) {
-      const parts = line.split(',').map(p => p.trim());
-      if (parts.length < 2) { skipped++; continue; }
-      const [name, emailRaw] = parts;
-      const email = emailRaw.toLowerCase();
-      if (!name || !isValidEmail(email) || existingEmails.has(email)) { skipped++; continue; }
-      existingEmails.add(email);
-      added.push({ id: `guest_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, name, email });
-    }
+  const invalidRowsCount = useMemo(
+    () => rows.filter((r) => (r.email ?? '').trim() !== '' && !isValidEmail(r.email ?? '')).length,
+    [rows]
+  );
 
-    if (added.length > 0) {
-      setGuests(prev => [...prev, ...added]);
-      setPasteText('');
-      setResultMsg({ type: 'success', text: `Added ${added.length} guest(s) from pasted list.${skipped > 0 ? ` Skipped ${skipped} invalid/duplicate line(s).` : ''}` });
-    } else {
-      setResultMsg({ type: 'error', text: 'No valid "Name, Email" rows found in the pasted text.' });
-    }
-  };
+  const unknownPlaceholders = useMemo(
+    () => findUnknownPlaceholders(`${subject} ${body}`, columns),
+    [subject, body, columns]
+  );
 
-  const handleRemoveGuest = (id: string) => {
-    setGuests(prev => prev.filter(g => g.id !== id));
-  };
+  // Keep previewIndex clamped to validRecipients bounds
+  const safePreviewIndex = validRecipients.length > 0 ? Math.min(previewIndex, validRecipients.length - 1) : 0;
+  const previewRecipient = validRecipients[safePreviewIndex];
 
-  const handleClearGuests = () => setGuests([]);
+  // Directory picker filtering
+  const eligibleDirectoryGuests = directoryGuests.filter((g) => isValidEmail(g.email || ''));
+  const eligibleMembers = members.filter((m) => m.status !== 'Terminated' && isValidEmail(m.email || ''));
 
-  // Guests in the Directory that have an email on file — invites need one, so
-  // records without an email address aren't selectable here.
-  const eligibleDirectoryGuests = directoryGuests.filter(g => isValidEmail(g.email || ''));
-  // Terminated members can't log in anymore but their record stays on file —
-  // exclude them from invites the same way an email-less guest is excluded.
-  const eligibleMembers = members.filter(m => m.status !== 'Terminated' && isValidEmail(m.email || ''));
-
-  const filteredDirectoryGuests = eligibleDirectoryGuests.filter(g => {
+  const filteredDirectoryGuests = eligibleDirectoryGuests.filter((g) => {
     const q = pickerSearch.toLowerCase();
     if (!q) return true;
     return (
@@ -162,7 +272,7 @@ export default function GuestInvitesPage() {
     );
   });
 
-  const filteredMembers = eligibleMembers.filter(m => {
+  const filteredMembers = eligibleMembers.filter((m) => {
     const q = pickerSearch.toLowerCase();
     if (!q) return true;
     return (
@@ -181,45 +291,108 @@ export default function GuestInvitesPage() {
   };
 
   const togglePickerSelection = (key: string) => {
-    setPickerSelectedIds(prev => {
+    setPickerSelectedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(key)) next.delete(key); else next.add(key);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   };
 
+  const existingEmailSet = useMemo(
+    () => new Set(rows.map((r) => (r.email || '').trim().toLowerCase()).filter(Boolean)),
+    [rows]
+  );
+
   const handleAddFromDirectory = () => {
-    const existingEmails = new Set(guests.map(g => g.email));
-    const selectedGuests = eligibleDirectoryGuests.filter(g => pickerSelectedIds.has(`guests:${g.id}`));
-    const selectedMembers = eligibleMembers.filter(m => pickerSelectedIds.has(`members:${m.id}`));
+    const selectedGuests = eligibleDirectoryGuests.filter((g) => pickerSelectedIds.has(`guests:${g.id}`));
+    const selectedMembers = eligibleMembers.filter((m) => pickerSelectedIds.has(`members:${m.id}`));
 
-    const toAdd = [...selectedGuests, ...selectedMembers]
-      .filter(p => !existingEmails.has((p.email || '').toLowerCase()))
-      .map(p => ({
-        id: `guest_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        name: p.name,
-        email: (p.email || '').toLowerCase(),
-      }));
+    const newRowsRaw: Record<string, string>[] = [];
+    const seen = new Set(existingEmailSet);
 
-    if (toAdd.length > 0) {
-      setGuests(prev => [...prev, ...toAdd]);
+    for (const g of selectedGuests) {
+      const email = (g.email || '').trim().toLowerCase();
+      if (!email || seen.has(email)) continue;
+      seen.add(email);
+      newRowsRaw.push({
+        name: g.name,
+        email,
+        ...(g.organization ? { organization: g.organization } : {}),
+        ...(g.designation ? { role: g.designation } : {}),
+      });
+    }
+
+    for (const m of selectedMembers) {
+      const email = (m.email || '').trim().toLowerCase();
+      if (!email || seen.has(email)) continue;
+      seen.add(email);
+      newRowsRaw.push({
+        name: m.name,
+        email,
+        ...(m.division ? { division: m.division } : {}),
+        ...(m.role ? { role: m.role } : {}),
+        ...(m.memberCampus ? { campus: m.memberCampus } : {}),
+      });
+    }
+
+    if (newRowsRaw.length > 0) {
+      const extraCols = new Set(columns);
+      for (const r of newRowsRaw) {
+        for (const k of Object.keys(r)) extraCols.add(k);
+      }
+      const nextCols = Array.from(extraCols);
+      const nonEmptyExisting = rows.filter((r) => nextCols.some((c) => (r[c] ?? '').trim() !== ''));
+      const normalizedAdded = newRowsRaw.map((r) => ({ ...makeBlankRow(nextCols), ...r }));
+      const normalizedExisting = nonEmptyExisting.map((r) => ({ ...makeBlankRow(nextCols), ...r }));
+
+      setColumns(nextCols);
+      setRows([...normalizedExisting, ...normalizedAdded]);
+
       const parts = [
-        selectedGuests.length > 0 ? `${selectedGuests.length} from the Guest Directory` : '',
+        selectedGuests.length > 0 ? `${selectedGuests.length} from Guest Directory` : '',
         selectedMembers.length > 0 ? `${selectedMembers.length} from LEADS Members` : '',
-      ].filter(Boolean).join(' and ');
-      setResultMsg({ type: 'success', text: `Added ${toAdd.length} guest(s) — ${parts}.` });
+      ]
+        .filter(Boolean)
+        .join(' and ');
+      setResultMsg({ type: 'success', text: `Added ${newRowsRaw.length} recipient(s) — ${parts}.` });
     }
     setIsPickerOpen(false);
   };
 
-  const [badgeOption, setBadgeOption] = useState<string>('NONE');
-  const [customBadgeText, setCustomBadgeText] = useState<string>('');
-  const [bgPick, setBgPick] = useState<EmailBackgroundPick>(DEFAULT_BACKGROUND_PICK);
+  // Compose mode switching with clean plain <-> HTML conversion
+  const handleComposeModeChange = (nextMode: ComposeMode) => {
+    if (nextMode === composeMode) return;
+    if (composeMode === 'plain' && (nextMode === 'rich' || nextMode === 'html')) {
+      setBody((prev) => plainTextToHtml(prev));
+    } else if ((composeMode === 'rich' || composeMode === 'html') && nextMode === 'plain') {
+      setBody((prev) => htmlToPlainText(prev));
+    }
+    setComposeMode(nextMode);
+  };
 
-  const [attachments, setAttachments] = useState<ComposedAttachment[]>([]);
-  const [isProcessingAttachments, setIsProcessingAttachments] = useState(false);
-  const [attachmentError, setAttachmentError] = useState('');
+  const insertTokenIntoInput = (
+    el: HTMLInputElement | HTMLTextAreaElement | null,
+    currentValue: string,
+    setter: (v: string) => void,
+    token: string
+  ) => {
+    if (!el) {
+      setter(currentValue ? `${currentValue} ${token}` : token);
+      return;
+    }
+    const start = el.selectionStart ?? currentValue.length;
+    const end = el.selectionEnd ?? currentValue.length;
+    const next = currentValue.slice(0, start) + token + currentValue.slice(end);
+    setter(next);
+    requestAnimationFrame(() => {
+      el.focus();
+      const pos = start + token.length;
+      el.setSelectionRange(pos, pos);
+    });
+  };
 
+  // Attachments
   const handleAttachFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
     setAttachmentError('');
@@ -229,11 +402,13 @@ export default function GuestInvitesPage() {
       const existingBytes = attachments.reduce((sum, a) => sum + a.size, 0);
       const incomingBytes = files.reduce((sum, f) => sum + f.size, 0);
       if (existingBytes + incomingBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
-        setAttachmentError(`Total attachment size can't exceed ${formatBytes(MAX_TOTAL_ATTACHMENT_BYTES)} — most SMTP servers (including Outlook) reject larger messages, and this attaches the same file(s) to every guest's email.`);
+        setAttachmentError(
+          `Total attachment size can't exceed ${formatBytes(MAX_TOTAL_ATTACHMENT_BYTES)} — most SMTP servers (including Outlook) reject larger messages, and this attaches the same file(s) to every recipient's email.`
+        );
         return;
       }
       const newAttachments = await filesToAttachments(files);
-      setAttachments(prev => [...prev, ...newAttachments]);
+      setAttachments((prev) => [...prev, ...newAttachments]);
     } catch (err: any) {
       setAttachmentError(err?.message || 'Failed to read one or more files.');
     } finally {
@@ -242,16 +417,21 @@ export default function GuestInvitesPage() {
   };
 
   const handleRemoveAttachment = (filename: string) => {
-    setAttachments(prev => prev.filter(a => a.filename !== filename));
+    setAttachments((prev) => prev.filter((a) => a.filename !== filename));
   };
 
   const handleInsertAttachmentNote = () => {
     if (attachments.length === 0) return;
-    const line = buildAttachmentNoticeLine(attachments.map(a => a.filename));
-    setBodyText(prev => (prev.trim() ? `${prev}\n\n${line}` : line));
+    const line = buildAttachmentNoticeLine(attachments.map((a) => a.filename));
+    if (composeMode === 'rich') {
+      richEditorRef.current?.insertText(line);
+    } else if (composeMode === 'html') {
+      setBody((prev) => (prev.trim() ? `${prev}<p>${line}</p>` : `<p>${line}</p>`));
+    } else {
+      setBody((prev) => (prev.trim() ? `${prev}\n\n${line}` : line));
+    }
   };
 
-  /** The header tag chosen for the invite (shared by the real send and the preview). */
   const resolveBadgeText = (): string | undefined => {
     if (badgeOption === 'INVITATION') return '🎉 Official Invitation';
     if (badgeOption === 'ANNOUNCEMENT') return '📢 Official Announcement';
@@ -261,57 +441,94 @@ export default function GuestInvitesPage() {
     return undefined;
   };
 
-  const handleSendInvites = async () => {
-    if (guests.length === 0 || !subject.trim() || !bodyText.trim()) return;
+  const bodyPlainEquivalent = useMemo(
+    () => (composeMode === 'plain' ? body : htmlToPlainText(body)),
+    [body, composeMode]
+  );
+
+  const scheduleValid = sendMode === 'now' || (Boolean(sendAt) && !Number.isNaN(Date.parse(sendAt)) && Date.parse(sendAt) > Date.now());
+  const canSend =
+    !isSending &&
+    validRecipients.length > 0 &&
+    subject.trim().length > 0 &&
+    (body.trim().length > 0 || bodyPlainEquivalent.trim().length > 0) &&
+    scheduleValid;
+
+  const handleConfirmSend = async () => {
+    setIsConfirmOpen(false);
+    if (!canSend) return;
+
     setIsSending(true);
     setResultMsg(null);
-    setSendProgress({ sent: 0, failed: 0, total: guests.length });
+    setSendProgress({ sent: 0, failed: 0, total: validRecipients.length });
 
     let sent = 0;
     let failed = 0;
-    const task = beginTask({ label: `Sending ${guests.length} guest invite${guests.length === 1 ? '' : 's'}`, total: guests.length });
+    const isScheduled = sendMode === 'later' && sendAt;
+    const sendAtIso = isScheduled ? new Date(sendAt).toISOString() : undefined;
+    const task = beginTask({
+      label: `${isScheduled ? 'Scheduling' : 'Sending'} ${validRecipients.length} guest invite${validRecipients.length === 1 ? '' : 's'}`,
+      total: validRecipients.length,
+    });
 
     const resolvedBadgeText = resolveBadgeText();
+    const payloadAttachments = attachments.map(({ filename, contentBase64, contentType }) => ({
+      filename,
+      contentBase64,
+      contentType,
+    }));
+    const bodyIsHtml = composeMode !== 'plain';
 
-    // Same attachment(s) sent to every guest — computed once, not per-recipient.
-    const payloadAttachments = attachments.map(({ filename, contentBase64, contentType }) => ({ filename, contentBase64, contentType }));
+    for (const recipient of validRecipients) {
+      const mergedSubject = applyMailMerge(subject, recipient);
+      const mergedBody = applyMailMerge(body, recipient);
+      const mergedPlain = bodyIsHtml ? htmlToPlainText(mergedBody) || mergedBody : mergedBody;
 
-    for (const guest of guests) {
       try {
         const res = await fetch('/api/email/send', {
           method: 'POST',
           headers: authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             scope: 'SINGLE',
-            recipientEmail: guest.email,
-            subject: applyMailMerge(subject, guest.name, guest.email),
-            bodyText: applyMailMerge(bodyText, guest.name, guest.email),
+            recipientEmail: recipient.email.trim(),
+            subject: mergedSubject,
+            bodyText: mergedPlain,
+            ...(bodyIsHtml ? { bodyHtml: mergedBody, bodyIsHtml: true } : {}),
             category: 'GUEST_INVITE',
             badgeText: resolvedBadgeText,
             background: backgroundChoiceFor(bgPick),
             attachments: payloadAttachments,
+            ...(sendAtIso ? { sendAt: sendAtIso } : {}),
+            unsubscribeFooter,
           }),
         });
-        if (res.ok) sent++; else failed++;
+        if (res.ok) sent++;
+        else failed++;
       } catch {
         failed++;
       }
-      setSendProgress(prev => ({ ...prev, sent, failed }));
-      task.progress(sent + failed, `${sent} sent${failed ? `, ${failed} failed` : ''}`);
+      setSendProgress((prev) => ({ ...prev, sent, failed }));
+      task.progress(sent + failed, `${sent} ${isScheduled ? 'scheduled' : 'sent'}${failed ? `, ${failed} failed` : ''}`);
     }
 
     setIsSending(false);
-    task.finish(failed === 0 ? `All ${sent} invite${sent === 1 ? '' : 's'} sent.` : `${sent} sent, ${failed} failed — see Email Management > Outbox.`, { warn: failed > 0 });
+    const verb = isScheduled ? 'scheduled' : 'sent';
+    task.finish(
+      failed === 0
+        ? `All ${sent} invite${sent === 1 ? '' : 's'} ${verb}.`
+        : `${sent} ${verb}, ${failed} failed — see Email Management > Outbox.`,
+      { warn: failed > 0 }
+    );
     logAuditEvent(
       'GUEST_INVITES_SENT',
       user?.name || 'Centre Head',
-      `Sent ${sent} guest invite email(s) (${failed} failed) — subject: "${subject.trim()}"`,
+      `${isScheduled ? 'Scheduled' : 'Sent'} ${sent} mail-merge email(s) (${failed} failed) — subject: "${subject.trim()}"`,
       user?.email
     );
     setResultMsg(
       failed === 0
-        ? { type: 'success', text: `All ${sent} invite(s) sent successfully.` }
-        : { type: 'error', text: `${sent} sent, ${failed} failed to send. Check Email Management > Outbox for details.` }
+        ? { type: 'success', text: `All ${sent} invite(s) ${verb} successfully.` }
+        : { type: 'error', text: `${sent} ${verb}, ${failed} failed. Check Email Management > Outbox for details.` }
     );
   };
 
@@ -329,36 +546,72 @@ export default function GuestInvitesPage() {
     );
   }
 
-  const previewGuest = guests[0];
+  const mergedPreviewSubject = previewRecipient ? applyMailMerge(subject, previewRecipient) : subject;
+  const mergedPreviewBody = previewRecipient ? applyMailMerge(body, previewRecipient) : body;
+  const mergedPreviewPlain = composeMode === 'plain' ? mergedPreviewBody : htmlToPlainText(mergedPreviewBody);
 
   return (
     <div className="p-6 md:p-8 space-y-6">
-      <div>
-        <h1 className="text-xl font-bold text-theme-text-primary flex items-center gap-2">
-          <Send className="h-5 w-5 text-accent" />
-          Mail Merge
-        </h1>
-        <p className="text-xs text-theme-text-secondary">
-          Compose one message and personalize it for each guest using <code className="px-1 py-0.5 bg-theme-border/30 rounded text-[11px]">{'{{name}}'}</code> — pick people from the Guest Directory or add them by hand. This is a one-off send batch and isn&apos;t saved back to the Directory.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-theme-text-primary flex items-center gap-2">
+            <Send className="h-5 w-5 text-accent" />
+            Mail Merge
+          </h1>
+          <p className="text-xs text-theme-text-secondary">
+            Compose one message and personalize it for each recipient using{' '}
+            <code className="px-1 py-0.5 bg-theme-border/30 rounded text-[11px]">{'{{name}}'}</code> or any custom column — import CSV/TSV, paste from Excel/Sheets, or pick from the Directory.
+          </p>
+        </div>
+
+        {(hasSavedDraft || subject.trim() || body.trim()) && (
+          <div className="flex items-center gap-2 text-[11px] text-theme-text-secondary">
+            {draftSavedAt && (
+              <span>Draft saved {new Date(draftSavedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+            )}
+            <button
+              type="button"
+              onClick={handleDiscardDraft}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-danger/30 bg-danger/10 text-danger font-semibold hover:bg-danger/20 transition-all cursor-pointer"
+            >
+              <RotateCcw className="h-3 w-3" />
+              Discard Draft
+            </button>
+          </div>
+        )}
       </div>
 
       {resultMsg && (
-        <div className={`flex items-center gap-3 p-4 rounded-2xl text-xs animate-in fade-in duration-300 ${
-          resultMsg.type === 'success' ? 'bg-success/15 border border-success/20 text-theme-text-primary' : 'bg-danger/15 border border-danger/20 text-theme-text-primary'
-        }`}>
-          {resultMsg.type === 'success' ? <CheckCircle2 className="h-5 w-5 text-success shrink-0" /> : <AlertCircle className="h-5 w-5 text-danger shrink-0" />}
+        <div
+          className={`flex items-center gap-3 p-4 rounded-2xl text-xs animate-in fade-in duration-300 ${
+            resultMsg.type === 'success'
+              ? 'bg-success/15 border border-success/20 text-theme-text-primary'
+              : 'bg-danger/15 border border-danger/20 text-theme-text-primary'
+          }`}
+        >
+          {resultMsg.type === 'success' ? (
+            <CheckCircle2 className="h-5 w-5 text-success shrink-0" />
+          ) : (
+            <AlertCircle className="h-5 w-5 text-danger shrink-0" />
+          )}
           <span>{resultMsg.text}</span>
         </div>
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Guest List Panel */}
+        {/* Recipients Panel */}
         <div className="glass-panel rounded-2xl p-5 space-y-4">
-          <h2 className="text-sm font-bold text-theme-text-primary flex items-center gap-2">
-            <Users className="h-4 w-4 text-accent" />
-            Guest List ({guests.length})
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-theme-text-primary flex items-center gap-2">
+              <Users className="h-4 w-4 text-accent" />
+              Recipients ({validRecipients.length} valid)
+            </h2>
+            {invalidRowsCount > 0 && (
+              <span className="text-[11px] font-medium text-danger">
+                {invalidRowsCount} row{invalidRowsCount === 1 ? '' : 's'} with invalid email
+              </span>
+            )}
+          </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <button
@@ -379,116 +632,66 @@ export default function GuestInvitesPage() {
             </button>
           </div>
 
-          <form onSubmit={handleAddGuest} className="flex flex-col sm:flex-row gap-2">
-            <input
-              type="text"
-              value={guestName}
-              onChange={e => setGuestName(e.target.value)}
-              placeholder="Or type a guest name"
-              className="flex-1 min-w-0 px-3 py-2 bg-theme-background/30 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent"
-            />
-            <input
-              type="email"
-              value={guestEmail}
-              onChange={e => setGuestEmail(e.target.value)}
-              placeholder="guest@example.com"
-              className="flex-1 min-w-0 px-3 py-2 bg-theme-background/30 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent"
-            />
-            <button
-              type="submit"
-              className="flex items-center justify-center gap-1.5 px-3.5 py-2 bg-accent hover:bg-primary-light text-white text-xs font-semibold rounded-xl transition-all cursor-pointer shrink-0"
-            >
-              <UserPlus className="h-3.5 w-3.5" />
-              Add
-            </button>
-          </form>
-
-          <div className="space-y-1.5">
-            <label className="text-[11px] font-medium text-theme-text-secondary flex items-center gap-1.5">
-              <ClipboardList className="h-3.5 w-3.5" />
-              Or paste a list — one guest per line, as "Name, Email"
-            </label>
-            <textarea
-              value={pasteText}
-              onChange={e => setPasteText(e.target.value)}
-              placeholder={'Ananya Sharma, ananya@example.com\nRahul Verma, rahul@example.com'}
-              rows={3}
-              className="w-full px-3 py-2 bg-theme-background/30 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent font-mono"
-            />
-            <button
-              type="button"
-              onClick={handleBulkPaste}
-              disabled={!pasteText.trim()}
-              className="px-3.5 py-1.5 bg-theme-border/30 hover:bg-theme-border/50 disabled:opacity-40 disabled:cursor-not-allowed text-theme-text-primary text-xs font-semibold rounded-xl transition-all cursor-pointer"
-            >
-              Parse & Add List
-            </button>
-          </div>
-
-          <div className="max-h-72 overflow-y-auto space-y-1.5 pt-2 border-t border-theme-border/20">
-            {guests.length === 0 ? (
-              <p className="text-xs text-theme-text-secondary py-4 text-center">No guests added yet.</p>
-            ) : (
-              guests.map(g => (
-                <div key={g.id} className="flex items-center justify-between gap-2 px-3 py-2 bg-theme-background/30 border border-theme-border/20 rounded-xl text-xs">
-                  <div className="min-w-0">
-                    <span className="font-semibold text-theme-text-primary block truncate">{g.name}</span>
-                    <span className="text-theme-text-secondary block truncate">{g.email}</span>
-                  </div>
-                  <button
-                    onClick={() => handleRemoveGuest(g.id)}
-                    className="p-1 text-danger hover:bg-danger/10 rounded-lg transition-all cursor-pointer shrink-0"
-                    title="Remove guest"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))
-            )}
-          </div>
-
-          {guests.length > 0 && (
-            <button
-              onClick={handleClearGuests}
-              className="flex items-center gap-1.5 text-[11px] text-danger hover:underline cursor-pointer"
-            >
-              <Trash2 className="h-3 w-3" />
-              Clear all guests
-            </button>
-          )}
+          <MailMergeGrid
+            columns={columns}
+            rows={rows}
+            onColumnsChange={setColumns}
+            onRowsChange={setRows}
+            onNotify={setResultMsg}
+            allowQuickChips
+          />
         </div>
 
-        {/* Template Composer Panel */}
+        {/* Template Composer & Preview Panel */}
         <div className="glass-panel rounded-2xl p-5 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-bold text-theme-text-primary flex items-center gap-2">
               <Mail className="h-4 w-4 text-accent" />
               Invitation Template
             </h2>
             <div className="flex items-center gap-1 bg-theme-border/20 rounded-xl p-1">
               <button
-                onClick={() => setPreviewMode('edit')}
-                className={`px-2.5 py-1 text-[11px] font-semibold rounded-lg transition-all cursor-pointer flex items-center gap-1 ${previewMode === 'edit' ? 'bg-accent text-white' : 'text-theme-text-secondary'}`}
+                type="button"
+                onClick={() => setViewTab('edit')}
+                className={`px-2.5 py-1 text-[11px] font-semibold rounded-lg transition-all cursor-pointer flex items-center gap-1 ${
+                  viewTab === 'edit' ? 'bg-accent text-white' : 'text-theme-text-secondary'
+                }`}
               >
                 <Code2 className="h-3 w-3" /> Edit
               </button>
               <button
-                onClick={() => setPreviewMode('preview')}
-                disabled={!previewGuest}
-                className={`px-2.5 py-1 text-[11px] font-semibold rounded-lg transition-all cursor-pointer flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed ${previewMode === 'preview' ? 'bg-accent text-white' : 'text-theme-text-secondary'}`}
+                type="button"
+                onClick={() => setViewTab('preview')}
+                disabled={validRecipients.length === 0}
+                className={`px-2.5 py-1 text-[11px] font-semibold rounded-lg transition-all cursor-pointer flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed ${
+                  viewTab === 'preview' ? 'bg-accent text-white' : 'text-theme-text-secondary'
+                }`}
               >
                 <Eye className="h-3 w-3" /> Preview
               </button>
             </div>
           </div>
 
-          {previewMode === 'edit' ? (
+          {unknownPlaceholders.length > 0 && (
+            <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-theme-text-primary">
+              <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-semibold">Unknown placeholder{unknownPlaceholders.length === 1 ? '' : 's'}:</span>{' '}
+                {unknownPlaceholders.map((p) => `{{${p}}}`).join(', ')}.{' '}
+                <span className="text-theme-text-secondary">
+                  Add matching column{unknownPlaceholders.length === 1 ? '' : 's'} in the grid or fix the spelling so they get replaced.
+                </span>
+              </div>
+            </div>
+          )}
+
+          {viewTab === 'edit' ? (
             <>
               <div className="space-y-1.5">
                 <label className="block text-[11px] font-medium text-theme-text-secondary">Header Tag / Badge Style</label>
                 <select
                   value={badgeOption}
-                  onChange={e => setBadgeOption(e.target.value)}
+                  onChange={(e) => setBadgeOption(e.target.value)}
                   className="w-full px-3 py-2 bg-theme-background/30 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent"
                 >
                   <option value="NONE">None (Clean Corporate Email - Recommended)</option>
@@ -502,92 +705,160 @@ export default function GuestInvitesPage() {
                   <input
                     type="text"
                     value={customBadgeText}
-                    onChange={e => setCustomBadgeText(e.target.value)}
+                    onChange={(e) => setCustomBadgeText(e.target.value)}
                     placeholder="Enter custom badge text (e.g. 🎓 Guest Invite)"
                     className="w-full px-3 py-1.5 bg-theme-background/30 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent mt-1"
                   />
                 )}
               </div>
+
               <EmailBackgroundPicker value={bgPick} onChange={setBgPick} disabled={isSending} />
+
+              {/* Subject with clickable {{column}} chips */}
               <div className="space-y-1.5">
-                <label className="block text-[11px] font-medium text-theme-text-secondary">Subject</label>
-                <input
-                  type="text"
-                  value={subject}
-                  onChange={e => setSubject(e.target.value)}
-                  placeholder="You're invited, @name!"
-                  className="w-full px-3 py-2 bg-theme-background/30 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="block text-[11px] font-medium text-theme-text-secondary">Message</label>
-                  <div className="flex items-center gap-1.5 text-[10px]">
-                    <span className="text-theme-text-secondary font-medium">Quick Insert:</span>
-                    <button
-                      type="button"
-                      onClick={() => setBodyText(prev => prev + ' @name ')}
-                      className="px-2 py-0.5 bg-accent/15 text-accent border border-accent/30 rounded-md font-semibold hover:bg-accent/25 transition-all cursor-pointer"
-                      title="Insert guest name tag"
-                    >
-                      + @name
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setBodyText(prev => prev + ' @email ')}
-                      className="px-2 py-0.5 bg-accent/15 text-accent border border-accent/30 rounded-md font-semibold hover:bg-accent/25 transition-all cursor-pointer"
-                      title="Insert guest email tag"
-                    >
-                      + @email
-                    </button>
-                    {attachments.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <label className="block text-[11px] font-medium text-theme-text-secondary">Subject</label>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {columns.map((col) => (
                       <button
+                        key={`subj-${col}`}
                         type="button"
-                        onClick={handleInsertAttachmentNote}
-                        className="px-2 py-0.5 bg-accent/15 text-accent border border-accent/30 rounded-md font-semibold hover:bg-accent/25 transition-all cursor-pointer"
-                        title="Insert a 'Please find attached...' line naming the current attachments"
+                        onClick={() => insertTokenIntoInput(subjectInputRef.current, subject, setSubject, `{{${col}}}`)}
+                        className="px-1.5 py-0.5 bg-accent/15 text-accent border border-accent/30 rounded-md font-mono text-[10px] font-semibold hover:bg-accent/25 transition-all cursor-pointer"
+                        title={`Insert {{${col}}} into subject`}
                       >
-                        + Attachment Note
+                        {`{{${col}}}`}
                       </button>
-                    )}
+                    ))}
                   </div>
                 </div>
-                <textarea
-                  value={bodyText}
-                  onChange={e => setBodyText(e.target.value)}
-                  placeholder={'Dear @name,\n\nYou are cordially invited to...'}
-                  rows={10}
+                <input
+                  ref={subjectInputRef}
+                  type="text"
+                  value={subject}
+                  onChange={(e) => setSubject(e.target.value)}
+                  placeholder="You're invited, {{name}}!"
                   className="w-full px-3 py-2 bg-theme-background/30 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent"
                 />
               </div>
 
+              {/* Message with 3 Compose Modes */}
               <div className="space-y-1.5">
-                <label className="block text-[11px] font-medium text-theme-text-secondary flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <label className="block text-[11px] font-medium text-theme-text-secondary">Message</label>
+                    <div className="inline-flex items-center gap-0.5 bg-theme-border/20 rounded-lg p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => handleComposeModeChange('rich')}
+                        className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer flex items-center gap-1 transition-all ${
+                          composeMode === 'rich' ? 'bg-accent text-white' : 'text-theme-text-secondary hover:text-theme-text-primary'
+                        }`}
+                      >
+                        <Type className="h-3 w-3" /> Rich
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleComposeModeChange('plain')}
+                        className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer flex items-center gap-1 transition-all ${
+                          composeMode === 'plain' ? 'bg-accent text-white' : 'text-theme-text-secondary hover:text-theme-text-primary'
+                        }`}
+                      >
+                        <FileText className="h-3 w-3" /> Plain
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleComposeModeChange('html')}
+                        className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer flex items-center gap-1 transition-all ${
+                          composeMode === 'html' ? 'bg-accent text-white' : 'text-theme-text-secondary hover:text-theme-text-primary'
+                        }`}
+                      >
+                        <Code2 className="h-3 w-3" /> HTML
+                      </button>
+                    </div>
+                  </div>
+
+                  {attachments.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleInsertAttachmentNote}
+                      className="px-2 py-0.5 bg-accent/15 text-accent border border-accent/30 rounded-md text-[10px] font-semibold hover:bg-accent/25 transition-all cursor-pointer"
+                      title="Insert a 'Please find attached...' line naming the current attachments"
+                    >
+                      + Attachment Note
+                    </button>
+                  )}
+                </div>
+
+                {composeMode === 'rich' ? (
+                  <MailMergeRichEditor
+                    ref={richEditorRef}
+                    value={body}
+                    onChange={setBody}
+                    mergeColumns={columns}
+                    placeholder="Dear {{name}}, you are cordially invited to..."
+                  />
+                ) : (
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-theme-card-border bg-theme-background/30 text-[11px]">
+                      <span className="font-semibold text-theme-text-secondary">Insert variable:</span>
+                      {columns.map((col) => (
+                        <button
+                          key={`body-${col}`}
+                          type="button"
+                          onClick={() => insertTokenIntoInput(bodyTextareaRef.current, body, setBody, `{{${col}}}`)}
+                          className="cursor-pointer rounded-md border border-accent/30 bg-accent/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-accent transition hover:bg-accent/25"
+                        >
+                          {`{{${col}}}`}
+                        </button>
+                      ))}
+                    </div>
+                    <textarea
+                      ref={bodyTextareaRef}
+                      value={body}
+                      onChange={(e) => setBody(e.target.value)}
+                      placeholder={
+                        composeMode === 'html'
+                          ? '<p>Dear {{name}},</p>\n<p>You are cordially invited to...</p>'
+                          : 'Dear {{name}},\n\nYou are cordially invited to...'
+                      }
+                      rows={11}
+                      className={`w-full px-3 py-2 bg-theme-background/30 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent ${
+                        composeMode === 'html' ? 'font-mono' : ''
+                      }`}
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Attachments */}
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-medium text-theme-text-secondary flex items-center gap-1.5">
                   <Paperclip className="h-3.5 w-3.5" />
-                  Attachments (optional — same file(s) sent to every guest)
+                  Attachments (optional — same file(s) sent to every recipient)
                 </label>
                 <label className="flex items-center justify-center gap-2 px-3 py-2.5 bg-theme-background/30 border border-dashed border-theme-card-border rounded-xl text-xs text-theme-text-secondary cursor-pointer hover:border-accent hover:text-accent transition-all">
-                  {isProcessingAttachments ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Paperclip className="h-3.5 w-3.5" />
-                  )}
+                  {isProcessingAttachments ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Paperclip className="h-3.5 w-3.5" />}
                   <span className="font-medium">Click to attach file(s) (max {formatBytes(MAX_TOTAL_ATTACHMENT_BYTES)} total)</span>
                   <input
                     type="file"
                     multiple
                     className="hidden"
-                    onChange={e => { handleAttachFiles(e.target.files); e.target.value = ''; }}
+                    onChange={(e) => {
+                      handleAttachFiles(e.target.files);
+                      e.target.value = '';
+                    }}
                     disabled={isProcessingAttachments}
                   />
                 </label>
-                {attachmentError && (
-                  <p className="text-[11px] text-danger">{attachmentError}</p>
-                )}
+                {attachmentError && <p className="text-[11px] text-danger">{attachmentError}</p>}
                 {attachments.length > 0 && (
                   <div className="space-y-1.5">
-                    {attachments.map(a => (
-                      <div key={a.filename} className="flex items-center justify-between gap-2 px-3 py-2 bg-theme-background/30 border border-theme-border/20 rounded-xl text-xs">
+                    {attachments.map((a) => (
+                      <div
+                        key={a.filename}
+                        className="flex items-center justify-between gap-2 px-3 py-2 bg-theme-background/30 border border-theme-border/20 rounded-xl text-xs"
+                      >
                         <div className="min-w-0 flex items-center gap-2">
                           <Paperclip className="h-3.5 w-3.5 text-theme-text-secondary shrink-0" />
                           <span className="font-semibold text-theme-text-primary truncate">{a.filename}</span>
@@ -606,46 +877,279 @@ export default function GuestInvitesPage() {
                   </div>
                 )}
               </div>
+
+              {/* Sending Options */}
+              <div className="p-3.5 rounded-2xl border border-theme-card-border bg-theme-background/30 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-theme-text-primary flex items-center gap-1.5">
+                    <Clock className="h-3.5 w-3.5 text-accent" />
+                    Delivery Timing
+                  </span>
+                  <div className="inline-flex items-center gap-1 bg-theme-border/20 rounded-lg p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setSendMode('now')}
+                      className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer transition-all ${
+                        sendMode === 'now' ? 'bg-accent text-white' : 'text-theme-text-secondary'
+                      }`}
+                    >
+                      Send Immediately
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSendMode('later')}
+                      className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer transition-all ${
+                        sendMode === 'later' ? 'bg-accent text-white' : 'text-theme-text-secondary'
+                      }`}
+                    >
+                      Schedule for Later
+                    </button>
+                  </div>
+                </div>
+
+                {sendMode === 'later' && (
+                  <div className="space-y-1">
+                    <input
+                      type="datetime-local"
+                      value={sendAt}
+                      onChange={(e) => setSendAt(e.target.value)}
+                      className="w-full px-3 py-2 bg-theme-background/50 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent"
+                    />
+                    {!scheduleValid && (
+                      <p className="text-[11px] text-danger">Choose a valid future date and time.</p>
+                    )}
+                  </div>
+                )}
+
+                <label className="flex items-center gap-2 text-xs text-theme-text-secondary cursor-pointer select-none pt-1 border-t border-theme-border/20">
+                  <input
+                    type="checkbox"
+                    checked={unsubscribeFooter}
+                    onChange={(e) => setUnsubscribeFooter(e.target.checked)}
+                    className="rounded border-theme-card-border accent-accent cursor-pointer"
+                  />
+                  <span>Include optional List-Unsubscribe header &amp; footer</span>
+                </label>
+              </div>
             </>
           ) : (
-            <div className="space-y-2">
-              <p className="text-[11px] text-theme-text-secondary">Previewing as sent to <strong>{previewGuest?.name}</strong> ({previewGuest?.email})</p>
+            /* Live Preview Panel */
+            <div className="space-y-3">
+              {/* Recipient Stepper + Toggles */}
+              <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-theme-background/30 border border-theme-border/20">
+                <div className="flex items-center gap-1.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewIndex((i) => Math.max(0, i - 1))}
+                    disabled={safePreviewIndex <= 0}
+                    aria-label="Previous recipient"
+                    className="p-1 rounded-lg border border-theme-card-border hover:bg-theme-border/30 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="font-mono text-[11px] font-semibold px-1.5 text-theme-text-primary">
+                    {validRecipients.length > 0 ? `${safePreviewIndex + 1} / ${validRecipients.length}` : '0 / 0'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewIndex((i) => Math.min(validRecipients.length - 1, i + 1))}
+                    disabled={safePreviewIndex >= validRecipients.length - 1}
+                    aria-label="Next recipient"
+                    className="p-1 rounded-lg border border-theme-card-border hover:bg-theme-border/30 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                  {previewRecipient && (
+                    <span className="text-[11px] text-theme-text-secondary truncate max-w-[180px] ml-1">
+                      <strong>{previewRecipient.name || '(no name)'}</strong> ({previewRecipient.email})
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <div className="inline-flex bg-theme-border/20 rounded-lg p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewRenderMode('rendered')}
+                      className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer ${
+                        previewRenderMode === 'rendered' ? 'bg-accent text-white' : 'text-theme-text-secondary'
+                      }`}
+                    >
+                      Rendered
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewRenderMode('plaintext')}
+                      className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer ${
+                        previewRenderMode === 'plaintext' ? 'bg-accent text-white' : 'text-theme-text-secondary'
+                      }`}
+                    >
+                      Plain text
+                    </button>
+                  </div>
+
+                  {previewRenderMode === 'rendered' && (
+                    <div className="inline-flex bg-theme-border/20 rounded-lg p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewViewport('desktop')}
+                        title="Desktop viewport"
+                        className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer flex items-center gap-1 ${
+                          previewViewport === 'desktop' ? 'bg-accent text-white' : 'text-theme-text-secondary'
+                        }`}
+                      >
+                        <Monitor className="h-3 w-3" /> Desktop
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewViewport('mobile')}
+                        title="Mobile 375px viewport"
+                        className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer flex items-center gap-1 ${
+                          previewViewport === 'mobile' ? 'bg-accent text-white' : 'text-theme-text-secondary'
+                        }`}
+                      >
+                        <Smartphone className="h-3 w-3" /> Mobile
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
               <div className="px-3.5 py-2 bg-theme-background/30 border border-theme-border/20 rounded-xl text-xs">
                 <span className="text-[9px] text-theme-text-secondary uppercase font-bold mr-2">Subject</span>
-                <span className="font-bold text-theme-text-primary">{applyMailMerge(subject, previewGuest?.name || '', previewGuest?.email || '') || '(no subject)'}</span>
+                <span className="font-bold text-theme-text-primary">{mergedPreviewSubject || '(no subject)'}</span>
               </div>
-              <EmailHtmlPreview
-                title="Guest invite preview"
-                subject={applyMailMerge(subject, previewGuest?.name || '', previewGuest?.email || '')}
-                bodyText={applyMailMerge(bodyText, previewGuest?.name || '', previewGuest?.email || '')}
-                category="GUEST_INVITE"
-                badgeText={resolveBadgeText()}
-                background={backgroundChoiceFor(bgPick)}
-                className="w-full h-[460px] rounded-2xl border border-theme-border/30 bg-slate-200"
-              />
-              {attachments.length > 0 && <p className="text-[10px] text-theme-text-secondary">Attached: {attachments.map(a => a.filename).join(', ')}</p>}
+
+              {previewRenderMode === 'rendered' ? (
+                <div className={previewViewport === 'mobile' ? 'flex justify-center bg-theme-background/20 rounded-2xl p-3 border border-theme-border/20' : ''}>
+                  <div className={previewViewport === 'mobile' ? 'w-[375px] max-w-full' : 'w-full'}>
+                    <EmailHtmlPreview
+                      title="Guest invite preview"
+                      subject={mergedPreviewSubject}
+                      bodyText={mergedPreviewPlain}
+                      bodyHtml={composeMode !== 'plain' ? mergedPreviewBody : undefined}
+                      bodyIsHtml={composeMode !== 'plain'}
+                      category="GUEST_INVITE"
+                      badgeText={resolveBadgeText()}
+                      background={backgroundChoiceFor(bgPick)}
+                      className="w-full h-[460px] rounded-2xl border border-theme-border/30 bg-slate-200"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <pre className="w-full min-h-[260px] max-h-[460px] overflow-auto p-4 rounded-2xl border border-theme-border/30 bg-theme-background/40 text-xs text-theme-text-primary whitespace-pre-wrap font-mono leading-relaxed">
+                  {mergedPreviewPlain || '(empty message)'}
+                  {unsubscribeFooter ? '\n\n---\nTo unsubscribe from future mailings, reply with "UNSUBSCRIBE".' : ''}
+                </pre>
+              )}
+
+              {attachments.length > 0 && (
+                <p className="text-[10px] text-theme-text-secondary">
+                  Attached: {attachments.map((a) => a.filename).join(', ')}
+                </p>
+              )}
             </div>
           )}
 
           <button
-            onClick={handleSendInvites}
-            disabled={isSending || guests.length === 0 || !subject.trim() || !bodyText.trim()}
+            type="button"
+            onClick={() => setIsConfirmOpen(true)}
+            disabled={!canSend}
             className="w-full flex items-center justify-center gap-2 py-3 bg-accent hover:bg-primary-light disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold rounded-xl transition-all shadow-md shadow-accent/15 cursor-pointer text-xs"
           >
             {isSending ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" />
-                Sending {sendProgress.sent + sendProgress.failed} / {sendProgress.total}...
+                {sendMode === 'later' ? 'Scheduling' : 'Sending'} {sendProgress.sent + sendProgress.failed} / {sendProgress.total}...
               </>
             ) : (
               <>
-                <Send className="h-4 w-4" />
-                Send to {guests.length} Guest{guests.length === 1 ? '' : 's'}
+                {sendMode === 'later' ? <Clock className="h-4 w-4" /> : <Send className="h-4 w-4" />}
+                {sendMode === 'later' ? 'Schedule' : 'Send'} to {validRecipients.length} Recipient{validRecipients.length === 1 ? '' : 's'}
               </>
             )}
           </button>
         </div>
       </div>
+
+      {/* Send Confirmation Modal */}
+      {isConfirmOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm p-4 animate-in fade-in duration-200">
+          <div className="glass-panel w-full max-w-md rounded-3xl p-6 space-y-4 border border-white/15 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold text-theme-text-primary flex items-center gap-2">
+                <Send className="h-4 w-4 text-accent" />
+                Confirm {sendMode === 'later' ? 'Scheduled Campaign' : 'Mail Merge Send'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setIsConfirmOpen(false)}
+                className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-theme-border/30 text-theme-text-secondary cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="space-y-2 rounded-2xl bg-theme-background/40 border border-theme-border/20 p-4 text-xs">
+              <div className="flex justify-between gap-2">
+                <span className="text-theme-text-secondary">Recipients:</span>
+                <span className="font-bold text-theme-text-primary">{validRecipients.length} valid</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-theme-text-secondary">Subject (1st):</span>
+                <span className="font-semibold text-theme-text-primary truncate max-w-[240px]">
+                  {mergedPreviewSubject || '(no subject)'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-theme-text-secondary">Format:</span>
+                <span className="font-semibold text-theme-text-primary uppercase">{composeMode}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-theme-text-secondary">Delivery:</span>
+                <span className="font-semibold text-theme-text-primary">
+                  {sendMode === 'later' && sendAt ? `Scheduled (${new Date(sendAt).toLocaleString()})` : 'Immediately'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-theme-text-secondary">Attachments:</span>
+                <span className="font-semibold text-theme-text-primary">{attachments.length} file(s)</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-theme-text-secondary">List-Unsubscribe:</span>
+                <span className="font-semibold text-theme-text-primary">{unsubscribeFooter ? 'Enabled' : 'Disabled'}</span>
+              </div>
+            </div>
+
+            {(invalidRowsCount > 0 || unknownPlaceholders.length > 0) && (
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-theme-text-primary space-y-1">
+                {invalidRowsCount > 0 && <p>• {invalidRowsCount} row(s) without valid email will be skipped.</p>}
+                {unknownPlaceholders.length > 0 && (
+                  <p>• Unresolved placeholders: {unknownPlaceholders.map((p) => `{{${p}}}`).join(', ')}</p>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setIsConfirmOpen(false)}
+                className="px-4 py-2 rounded-xl border border-theme-card-border text-xs font-semibold text-theme-text-secondary hover:text-theme-text-primary cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmSend}
+                className="px-4 py-2 rounded-xl bg-accent hover:bg-primary-light text-white text-xs font-semibold cursor-pointer flex items-center gap-1.5"
+              >
+                {sendMode === 'later' ? <Clock className="h-3.5 w-3.5" /> : <Send className="h-3.5 w-3.5" />}
+                Confirm &amp; {sendMode === 'later' ? 'Schedule' : 'Send'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Guest Directory Picker Modal */}
       {isPickerOpen && (
@@ -657,6 +1161,7 @@ export default function GuestInvitesPage() {
                 Add People
               </h2>
               <button
+                type="button"
                 onClick={() => setIsPickerOpen(false)}
                 className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-theme-border/30 text-theme-text-secondary hover:text-theme-text-primary transition-all cursor-pointer"
               >
@@ -668,14 +1173,18 @@ export default function GuestInvitesPage() {
               <button
                 type="button"
                 onClick={() => setPickerTab('guests')}
-                className={`flex-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg transition-all cursor-pointer ${pickerTab === 'guests' ? 'bg-accent text-white' : 'text-theme-text-secondary'}`}
+                className={`flex-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg transition-all cursor-pointer ${
+                  pickerTab === 'guests' ? 'bg-accent text-white' : 'text-theme-text-secondary'
+                }`}
               >
                 Guest Directory{eligibleDirectoryGuests.length > 0 ? ` (${eligibleDirectoryGuests.length})` : ''}
               </button>
               <button
                 type="button"
                 onClick={() => setPickerTab('members')}
-                className={`flex-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg transition-all cursor-pointer ${pickerTab === 'members' ? 'bg-accent text-white' : 'text-theme-text-secondary'}`}
+                className={`flex-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg transition-all cursor-pointer ${
+                  pickerTab === 'members' ? 'bg-accent text-white' : 'text-theme-text-secondary'
+                }`}
               >
                 LEADS Members{eligibleMembers.length > 0 ? ` (${eligibleMembers.length})` : ''}
               </button>
@@ -686,8 +1195,12 @@ export default function GuestInvitesPage() {
               <input
                 type="text"
                 value={pickerSearch}
-                onChange={e => setPickerSearch(e.target.value)}
-                placeholder={pickerTab === 'guests' ? 'Search by name, organization, or email...' : 'Search by name, role/department, or email...'}
+                onChange={(e) => setPickerSearch(e.target.value)}
+                placeholder={
+                  pickerTab === 'guests'
+                    ? 'Search by name, organization, or email...'
+                    : 'Search by name, role/department, or email...'
+                }
                 className="w-full bg-transparent border-0 focus:outline-none focus:ring-0 text-xs text-theme-text-primary placeholder-theme-text-secondary"
               />
             </div>
@@ -701,10 +1214,10 @@ export default function GuestInvitesPage() {
                 ) : filteredDirectoryGuests.length === 0 ? (
                   <p className="text-xs text-theme-text-secondary py-8 text-center">No matches for your search.</p>
                 ) : (
-                  filteredDirectoryGuests.map(g => {
+                  filteredDirectoryGuests.map((g) => {
                     const key = `guests:${g.id}`;
                     const isSelected = pickerSelectedIds.has(key);
-                    const alreadyAdded = guests.some(existing => existing.email === (g.email || '').toLowerCase());
+                    const alreadyAdded = existingEmailSet.has((g.email || '').trim().toLowerCase());
                     return (
                       <button
                         key={key}
@@ -712,7 +1225,9 @@ export default function GuestInvitesPage() {
                         disabled={alreadyAdded}
                         onClick={() => togglePickerSelection(key)}
                         className={`w-full flex items-center gap-2.5 text-left px-3 py-2.5 rounded-xl text-xs transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                          isSelected ? 'bg-accent/10 border border-accent/40' : 'bg-theme-background/30 border border-theme-border/20 hover:bg-theme-border/20'
+                          isSelected
+                            ? 'bg-accent/10 border border-accent/40'
+                            : 'bg-theme-background/30 border border-theme-border/20 hover:bg-theme-border/20'
                         }`}
                       >
                         {isSelected ? (
@@ -722,55 +1237,59 @@ export default function GuestInvitesPage() {
                         )}
                         <div className="min-w-0">
                           <span className="font-semibold text-theme-text-primary block truncate">
-                            {g.name}{g.organization ? ` — ${g.organization}` : ''}
+                            {g.name}
+                            {g.organization ? ` — ${g.organization}` : ''}
                           </span>
                           <span className="text-theme-text-secondary block truncate">
-                            {g.email}{alreadyAdded ? ' (already in list)' : ''}
+                            {g.email}
+                            {alreadyAdded ? ' (already in list)' : ''}
                           </span>
                         </div>
                       </button>
                     );
                   })
                 )
+              ) : eligibleMembers.length === 0 ? (
+                <p className="text-xs text-theme-text-secondary py-8 text-center">
+                  No Members Directory entries with an email address on file yet.
+                </p>
+              ) : filteredMembers.length === 0 ? (
+                <p className="text-xs text-theme-text-secondary py-8 text-center">No matches for your search.</p>
               ) : (
-                eligibleMembers.length === 0 ? (
-                  <p className="text-xs text-theme-text-secondary py-8 text-center">
-                    No Members Directory entries with an email address on file yet.
-                  </p>
-                ) : filteredMembers.length === 0 ? (
-                  <p className="text-xs text-theme-text-secondary py-8 text-center">No matches for your search.</p>
-                ) : (
-                  filteredMembers.map(m => {
-                    const key = `members:${m.id}`;
-                    const isSelected = pickerSelectedIds.has(key);
-                    const alreadyAdded = guests.some(existing => existing.email === (m.email || '').toLowerCase());
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        disabled={alreadyAdded}
-                        onClick={() => togglePickerSelection(key)}
-                        className={`w-full flex items-center gap-2.5 text-left px-3 py-2.5 rounded-xl text-xs transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                          isSelected ? 'bg-accent/10 border border-accent/40' : 'bg-theme-background/30 border border-theme-border/20 hover:bg-theme-border/20'
-                        }`}
-                      >
-                        {isSelected ? (
-                          <CheckSquare className="h-4 w-4 text-accent shrink-0" />
-                        ) : (
-                          <Square className="h-4 w-4 text-theme-text-secondary/60 shrink-0" />
-                        )}
-                        <div className="min-w-0">
-                          <span className="font-semibold text-theme-text-primary block truncate">
-                            {m.name}{m.role ? ` — ${m.role}` : ''}
-                          </span>
-                          <span className="text-theme-text-secondary block truncate">
-                            {m.email}{alreadyAdded ? ' (already in list)' : ''}
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })
-                )
+                filteredMembers.map((m) => {
+                  const key = `members:${m.id}`;
+                  const isSelected = pickerSelectedIds.has(key);
+                  const alreadyAdded = existingEmailSet.has((m.email || '').trim().toLowerCase());
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      disabled={alreadyAdded}
+                      onClick={() => togglePickerSelection(key)}
+                      className={`w-full flex items-center gap-2.5 text-left px-3 py-2.5 rounded-xl text-xs transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                        isSelected
+                          ? 'bg-accent/10 border border-accent/40'
+                          : 'bg-theme-background/30 border border-theme-border/20 hover:bg-theme-border/20'
+                      }`}
+                    >
+                      {isSelected ? (
+                        <CheckSquare className="h-4 w-4 text-accent shrink-0" />
+                      ) : (
+                        <Square className="h-4 w-4 text-theme-text-secondary/60 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <span className="font-semibold text-theme-text-primary block truncate">
+                          {m.name}
+                          {m.role ? ` — ${m.role}` : ''}
+                        </span>
+                        <span className="text-theme-text-secondary block truncate">
+                          {m.email}
+                          {alreadyAdded ? ' (already in list)' : ''}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })
               )}
             </div>
 
@@ -780,7 +1299,8 @@ export default function GuestInvitesPage() {
               disabled={pickerSelectedIds.size === 0}
               className="w-full py-3 bg-accent hover:bg-primary-light disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold rounded-xl transition-all shadow-md shadow-accent/15 cursor-pointer text-xs"
             >
-              Add {pickerSelectedIds.size > 0 ? `${pickerSelectedIds.size} Selected` : 'Selected'} Guest{pickerSelectedIds.size === 1 ? '' : 's'}
+              Add {pickerSelectedIds.size > 0 ? `${pickerSelectedIds.size} Selected` : 'Selected'} Guest
+              {pickerSelectedIds.size === 1 ? '' : 's'}
             </button>
           </div>
         </div>
