@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { readCollection, mutateCollection } from '@/lib/server-db';
-import { dispatchEmail, wrapInMasterEmailTemplate } from '@/lib/email-service';
+import { dispatchEmail, wrapInMasterEmailTemplateForCategory } from '@/lib/email-service';
 import { requireSession } from '@/lib/session';
 import { apiError } from '@/lib/api-error';
 import { getAccessLevelSettingsServer } from '@/lib/permissions-server';
@@ -78,7 +78,8 @@ export async function POST(request: Request) {
           to: created.targetMemberEmail,
           subject: `Approval requested: ${created.entityTitle}`,
           bodyText: `${created.requesterName} is asking you to approve the ${entityLabel.toLowerCase()} "${created.entityTitle}". Review here: ${targetLink}`,
-          bodyHtml: wrapInMasterEmailTemplate({
+          bodyHtml: await wrapInMasterEmailTemplateForCategory({
+            category: 'APPROVAL_REQUEST',
             pageTitle: `Approval requested: ${created.entityTitle}`,
             headerTitle: 'Approval Requested',
             headerSubtitle: `${entityLabel} sign-off needed`,

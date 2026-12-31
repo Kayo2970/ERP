@@ -113,7 +113,7 @@ export async function POST(request: Request) {
     // Proofread Request Email Dispatch — sent EXCLUSIVELY to the selected faculty proofreaders
     if (created && selectedFaculty.length > 0) {
       try {
-        const { dispatchEmail, wrapInMasterEmailTemplate } = await import('@/lib/email-service');
+        const { dispatchEmail, wrapInMasterEmailTemplateForCategory } = await import('@/lib/email-service');
         const { getAppBaseUrl } = await import('@/lib/app-url');
         const baseUrl = getAppBaseUrl(request);
         const designLink = `${baseUrl}/dashboard/designs?highlight=${created.id}`;
@@ -123,7 +123,8 @@ export async function POST(request: Request) {
           if (!faculty.email) continue;
           const bodyText = `Dear ${faculty.name},\n\nA design asset has been submitted and assigned to you for faculty proofreading: "${created.title}".\n\nCategory: ${created.category || 'Design Asset'}\nEvent: ${created.eventTitle || 'LEADS Event'}\nSubmitted By: ${created.designerName || 'Designer'} (${created.designerEmail || 'N/A'})\n\nPlease inspect and complete your proofread review here:\n${designLink}\n\nRegards,\nLEADS Design Portal`;
 
-          const bodyHtml = wrapInMasterEmailTemplate({
+          const bodyHtml = await wrapInMasterEmailTemplateForCategory({
+            category: 'SYSTEM',
             pageTitle: subject,
             badgeText: 'PROOFREAD REQUEST',
             badgeColor: '#6366f1',

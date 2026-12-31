@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { authHeaders } from '@/lib/local-data';
+import type { EmailTheme } from '@/lib/email-themes';
 
 type Background = 'default' | 'none' | { storageKey: string; blur: number } | undefined;
 
@@ -26,6 +27,9 @@ export function EmailHtmlPreview({
   badgeText,
   badgeColor,
   background,
+  themeId,
+  themeOverrides,
+  rawHtml,
   className = 'w-full h-[420px] rounded-2xl border border-slate-200 dark:border-white/15 bg-slate-200',
   frameColor = '#e2e8f0',
   title = 'Email preview',
@@ -38,6 +42,9 @@ export function EmailHtmlPreview({
   badgeText?: string;
   badgeColor?: string;
   background?: Background;
+  themeId?: string;
+  themeOverrides?: Partial<EmailTheme>;
+  rawHtml?: string;
   className?: string;
   frameColor?: string;
   title?: string;
@@ -45,8 +52,14 @@ export function EmailHtmlPreview({
   const [html, setHtml] = useState('');
   const [loading, setLoading] = useState(false);
   const bgKey = JSON.stringify(background ?? null);
+  const overridesKey = JSON.stringify(themeOverrides ?? null);
 
   useEffect(() => {
+    if (rawHtml !== undefined) {
+      setHtml('');
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     const t = setTimeout(async () => {
       setLoading(true);
@@ -54,7 +67,18 @@ export function EmailHtmlPreview({
         const res = await fetch('/api/email/preview', {
           method: 'POST',
           headers: authHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ subject, bodyText, bodyHtml, bodyIsHtml, category, badgeText, badgeColor, background }),
+          body: JSON.stringify({
+            subject,
+            bodyText,
+            bodyHtml,
+            bodyIsHtml,
+            category,
+            badgeText,
+            badgeColor,
+            background,
+            ...(themeId ? { themeId } : {}),
+            ...(themeOverrides && Object.keys(themeOverrides).length > 0 ? { themeOverrides } : {}),
+          }),
         });
         const data = await res.json().catch(() => ({}));
         if (!cancelled) setHtml(res.ok && typeof data.html === 'string' ? data.html : '');
@@ -65,11 +89,11 @@ export function EmailHtmlPreview({
       }
     }, 400);
     return () => { cancelled = true; clearTimeout(t); };
-    // `background` is tracked through bgKey so an inline object doesn't re-fire the effect on every render
+    // `background` and `themeOverrides` are tracked via serialized keys to avoid refetch loops
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subject, bodyText, bodyHtml, bodyIsHtml, category, badgeText, badgeColor, bgKey]);
+  }, [subject, bodyText, bodyHtml, bodyIsHtml, category, badgeText, badgeColor, bgKey, themeId, overridesKey, rawHtml]);
 
-  const shown = html || bodyHtml || '';
+  const shown = rawHtml ?? (html || bodyHtml || '');
   return (
     <div className="relative">
       <iframe title={title} sandbox="" srcDoc={shown ? toDocument(shown, frameColor) : ''} className={className} />

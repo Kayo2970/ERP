@@ -253,7 +253,66 @@ export function findUnknownPlaceholders(text: string, columns: string[]): string
   return Array.from(unknown);
 }
 
-/** Strips unsafe active tags/attributes from editor HTML. */
+const SAFE_IMG_SRC_RE = /^(?:\/api\/email\/images\?|cid:|https?:\/\/|data:image\/(?:png|jpe?g|webp|gif);base64,)/i;
+const SAFE_IMG_DIM_RE = /^\d+(?:\.\d+)?(?:px|%)?$|^auto$/i;
+const SAFE_STYLE_PROPS = new Set([
+  'display',
+  'max-width',
+  'width',
+  'height',
+  'margin',
+  'margin-left',
+  'margin-right',
+  'margin-top',
+  'margin-bottom',
+  'text-align',
+  'border',
+  'border-radius',
+  'vertical-align',
+]);
+
+function sanitizeInlineStyle(raw: string): string {
+  return raw
+    .split(';')
+    .map((decl) => decl.trim())
+    .filter(Boolean)
+    .map((decl) => {
+      const idx = decl.indexOf(':');
+      if (idx === -1) return '';
+      const prop = decl.slice(0, idx).trim().toLowerCase();
+      const val = decl.slice(idx + 1).trim();
+      if (!SAFE_STYLE_PROPS.has(prop)) return '';
+      if (/url\s*\(|expression\s*\(|javascript:/i.test(val)) return '';
+      return `${prop}:${val}`;
+    })
+    .filter(Boolean)
+    .join(';');
+}
+
+function sanitizeImgTag(tag: string): string {
+  const attr = (name: string): string | undefined => {
+    const re = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+    const m = re.exec(tag);
+    return m ? (m[1] ?? m[2] ?? m[3] ?? '').trim() : undefined;
+  };
+  const src = attr('src');
+  if (!src || !SAFE_IMG_SRC_RE.test(src)) return '';
+  const parts = [`src="${src.replace(/"/g, '&quot;')}"`];
+  const alt = attr('alt');
+  if (alt !== undefined) parts.push(`alt="${alt.replace(/"/g, '&quot;')}"`);
+  const width = attr('width');
+  if (width && SAFE_IMG_DIM_RE.test(width)) parts.push(`width="${width}"`);
+  const height = attr('height');
+  if (height && SAFE_IMG_DIM_RE.test(height)) parts.push(`height="${height}"`);
+  const style = attr('style');
+  if (style) {
+    const cleanStyle = sanitizeInlineStyle(style);
+    if (cleanStyle) parts.push(`style="${cleanStyle.replace(/"/g, '&quot;')}"`);
+  }
+  return `<img ${parts.join(' ')} />`;
+}
+
+/** Strips unsafe active tags/attributes from editor HTML while preserving text-align: justify and safe <img> tags. */
 export function sanitizeEditorHtml(html: string): string {
   return (html || '')
     .replace(/<script[\s\S]*?<\/script>/gi, '')
@@ -261,7 +320,9 @@ export function sanitizeEditorHtml(html: string): string {
     .replace(/<object[\s\S]*?<\/object>/gi, '')
     .replace(/<embed[^>]*>/gi, '')
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/javascript:/gi, '');
+    .replace(/javascript:/gi, '')
+    .replace(/expression\s*\(/gi, '')
+    .replace(/<img\b[^>]*>/gi, (match) => sanitizeImgTag(match));
 }
 
 function escapeHtmlBasic(text: string): string {

@@ -3,10 +3,12 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import {
   AlignCenter,
+  AlignJustify,
   AlignLeft,
   AlignRight,
   Bold,
   Code,
+  Image as ImageIcon,
   Italic,
   Link2,
   List,
@@ -20,7 +22,11 @@ import {
   Underline,
   Undo2,
   Unlink,
+  X,
 } from 'lucide-react';
+import { EmailImageLibrary, type EmailImageInsertOptions } from '@/components/email-image-library';
+import { getEmailImageUrl, type EmailImage } from '@/lib/email-images';
+import { sanitizeEditorHtml } from '@/lib/mail-merge';
 
 export interface MailMergeRichEditorHandle {
   insertText: (text: string) => void;
@@ -56,6 +62,7 @@ type ActiveFormats = {
   left: boolean;
   center: boolean;
   right: boolean;
+  justify: boolean;
 };
 
 const EMPTY_ACTIVE: ActiveFormats = {
@@ -68,18 +75,12 @@ const EMPTY_ACTIVE: ActiveFormats = {
   left: false,
   center: false,
   right: false,
+  justify: false,
 };
 
-/** Strips unsafe active tags, event handlers, and javascript: URIs on HTML paste. */
+/** Strips <style> blocks and delegates active-tag / img sanitization to shared helper. */
 function sanitizeHtml(html: string): string {
-  return (html || '')
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
-    .replace(/<iframe[\s\S]*?<\/iframe>/gi, '')
-    .replace(/<object[\s\S]*?<\/object>/gi, '')
-    .replace(/<embed[^>]*>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/javascript:/gi, '');
+  return sanitizeEditorHtml((html || '').replace(/<style[\s\S]*?<\/style>/gi, ''));
 }
 
 function isHtmlEmpty(html: string): boolean {
@@ -136,6 +137,7 @@ export const MailMergeRichEditor = forwardRef<MailMergeRichEditorHandle, MailMer
     const [linkOpen, setLinkOpen] = useState(false);
     const [linkUrl, setLinkUrl] = useState('https://');
     const [linkText, setLinkText] = useState('');
+    const [imagePickerOpen, setImagePickerOpen] = useState(false);
 
     const saveSelection = useCallback(() => {
       const el = editorRef.current;
@@ -196,6 +198,7 @@ export const MailMergeRichEditor = forwardRef<MailMergeRichEditorHandle, MailMer
           left: document.queryCommandState('justifyLeft'),
           center: document.queryCommandState('justifyCenter'),
           right: document.queryCommandState('justifyRight'),
+          justify: document.queryCommandState('justifyFull'),
         });
       } catch {
         // Ignore queryCommandState errors on detached ranges
@@ -310,6 +313,23 @@ export const MailMergeRichEditor = forwardRef<MailMergeRichEditorHandle, MailMer
       const escaped = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       insertHtmlAtCursor(
         `<code style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; background: rgba(148,163,184,0.18); padding: 1px 5px; border-radius: 4px;">${escaped}</code>`
+      );
+    };
+
+    const handleInsertImage = (img: EmailImage, options?: EmailImageInsertOptions) => {
+      const align = options?.align || 'center';
+      const width = options?.width || '100%';
+      const margin =
+        align === 'left'
+          ? 'margin:8px auto 8px 0;'
+          : align === 'right'
+            ? 'margin:8px 0 8px auto;'
+            : 'margin:8px auto;';
+      const safeAlt = (img.name || '').replace(/"/g, '&quot;');
+      const src = getEmailImageUrl(img.id);
+      setImagePickerOpen(false);
+      insertHtmlAtCursor(
+        `<img src="${src}" alt="${safeAlt}" style="display:block;max-width:100%;width:${width};height:auto;${margin}" />`
       );
     };
 
@@ -432,6 +452,9 @@ export const MailMergeRichEditor = forwardRef<MailMergeRichEditorHandle, MailMer
           <ToolbarButton title="Align right" active={active.right} onClick={() => exec('justifyRight')}>
             <AlignRight className="h-3.5 w-3.5" />
           </ToolbarButton>
+          <ToolbarButton title="Justify" active={active.justify} onClick={() => exec('justifyFull')}>
+            <AlignJustify className="h-3.5 w-3.5" />
+          </ToolbarButton>
 
           <span className="mx-1 h-4 w-px bg-theme-border" />
 
@@ -440,6 +463,18 @@ export const MailMergeRichEditor = forwardRef<MailMergeRichEditorHandle, MailMer
           </ToolbarButton>
           <ToolbarButton title="Remove link" onClick={() => exec('unlink')}>
             <Unlink className="h-3.5 w-3.5" />
+          </ToolbarButton>
+          <ToolbarButton
+            title="Insert image from library"
+            active={imagePickerOpen}
+            onClick={() => {
+              saveSelection();
+              setLinkOpen(false);
+              setShowColors(false);
+              setImagePickerOpen(true);
+            }}
+          >
+            <ImageIcon className="h-3.5 w-3.5" />
           </ToolbarButton>
           <ToolbarButton
             title="Insert divider"
@@ -538,6 +573,28 @@ export const MailMergeRichEditor = forwardRef<MailMergeRichEditorHandle, MailMer
             className="min-h-[240px] max-h-[460px] overflow-y-auto px-3.5 py-3 text-sm leading-relaxed text-theme-text-primary outline-none [&_a]:text-accent [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-theme-border [&_blockquote]:pl-3 [&_blockquote]:text-theme-text-secondary [&_h2]:mt-2 [&_h2]:mb-1 [&_h2]:text-lg [&_h2]:font-bold [&_h3]:mt-2 [&_h3]:mb-1 [&_h3]:text-base [&_h3]:font-semibold [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-1 [&_ul]:list-disc [&_ul]:pl-5"
           />
         </div>
+
+        {/* Insert Image Library Modal */}
+        {imagePickerOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm">
+            <div className="glass-panel max-h-[85vh] w-full max-w-2xl space-y-4 overflow-y-auto rounded-3xl border border-white/15 p-6 shadow-2xl">
+              <div className="flex items-center justify-between">
+                <h3 className="flex items-center gap-2 text-sm font-bold text-theme-text-primary">
+                  <ImageIcon className="h-4 w-4 text-accent" />
+                  Insert Image
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setImagePickerOpen(false)}
+                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-theme-text-secondary hover:bg-theme-border/30 hover:text-theme-text-primary"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <EmailImageLibrary showInsertOptions onSelect={handleInsertImage} />
+            </div>
+          </div>
+        )}
       </div>
     );
   }

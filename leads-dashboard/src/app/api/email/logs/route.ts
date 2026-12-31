@@ -1,6 +1,13 @@
 import { NextResponse } from 'next/server';
 import { readCollection } from '@/lib/server-db';
-import { EmailLog, sweepExpiredBufferedEmails } from '@/lib/email-service';
+import {
+  EmailLog,
+  sweepExpiredBufferedEmails,
+  deleteEmailLog,
+  clearEmailLogs,
+  retryFailedEmail,
+  retryAllFailedEmails,
+} from '@/lib/email-service';
 import { requireSession } from '@/lib/session';
 import { getAccessLevelSettingsServer, canManageEmailSettings } from '@/lib/permissions-server';
 import { apiError } from '@/lib/api-error';
@@ -56,6 +63,7 @@ export async function GET(request: Request) {
     const offset = Math.max(parseInt(params.get('offset') || '', 10) || 0, 0);
     const status = params.get('status') || 'ALL';
     const category = params.get('category') || 'ALL';
+    const batch = (params.get('batch') || '').trim().toLowerCase();
     const q = (params.get('q') || '').trim().toLowerCase();
     const fresh = params.get('fresh') === '1';
 
@@ -64,10 +72,12 @@ export async function GET(request: Request) {
     const matched = rows.filter(l => {
       if (status !== 'ALL' && l.status !== status) return false;
       if (category !== 'ALL' && l.category !== category) return false;
+      if (batch && !(l.batchName || '').toLowerCase().includes(batch)) return false;
       return !q
         || (l.to || '').toLowerCase().includes(q)
         || (l.subject || '').toLowerCase().includes(q)
-        || (l.category || '').toLowerCase().includes(q);
+        || (l.category || '').toLowerCase().includes(q)
+        || (l.batchName || '').toLowerCase().includes(q);
     });
 
     const logs = matched.slice(offset, offset + limit);
@@ -80,5 +90,83 @@ export async function GET(request: Request) {
     });
   } catch (err: any) {
     return apiError(err, 'email-logs-api-get', 500);
+  }
+}
+
+export async function POST(request: Request) {
+  try {
+    const actor = await requireSession(request);
+    const settings = await getAccessLevelSettingsServer();
+    if (!canManageEmailSettings(actor, settings)) {
+      return NextResponse.json({ error: 'You do not have permission to retry emails.' }, { status: 403 });
+    }
+    const body = await request.json();
+    const { action, id } = body || {};
+
+    if (action === 'retry') {
+      if (typeof id !== 'string' || !id.trim()) {
+        return NextResponse.json({ error: 'id is required for retry' }, { status: 400 });
+      }
+      const updated = await retryFailedEmail(id.trim());
+      cache = null;
+      if (!updated) {
+        return NextResponse.json({ error: 'Failed email log not found' }, { status: 404 });
+      }
+      return NextResponse.json({
+        success: updated.status === 'SENT',
+        log: updated,
+        message:
+          updated.status === 'SENT'
+            ? `Email to ${updated.to} was retried and sent.`
+            : `Retry failed for ${updated.to}: ${updated.errorMessage || 'unknown error'}.`,
+      });
+    }
+
+    if (action === 'retry_all_failed') {
+      const result = await retryAllFailedEmails();
+      cache = null;
+      return NextResponse.json({
+        success: true,
+        ...result,
+        message: `Retried ${result.attempted} failed email(s): ${result.sent} sent, ${result.failed} still failed.`,
+      });
+    }
+
+    return NextResponse.json({ error: 'Unsupported action' }, { status: 400 });
+  } catch (err: any) {
+    return apiError(err, 'email-logs-api-post', 500);
+  }
+}
+
+export async function DELETE(request: Request) {
+  try {
+    const actor = await requireSession(request);
+    const settings = await getAccessLevelSettingsServer();
+    if (!canManageEmailSettings(actor, settings)) {
+      return NextResponse.json({ error: 'You do not have permission to delete email logs.' }, { status: 403 });
+    }
+    const params = new URL(request.url).searchParams;
+    const id = params.get('id');
+    const all = params.get('all');
+    const includeBuffered = params.get('includeBuffered') === 'true';
+
+    if (all === 'true') {
+      const count = await clearEmailLogs(includeBuffered);
+      cache = null;
+      return NextResponse.json({ success: true, count });
+    }
+
+    if (id) {
+      const deleted = await deleteEmailLog(id);
+      cache = null;
+      if (!deleted) {
+        return NextResponse.json({ error: 'Email log not found' }, { status: 404 });
+      }
+      return NextResponse.json({ success: true });
+    }
+
+    return NextResponse.json({ error: 'id or all=true parameter is required' }, { status: 400 });
+  } catch (err: any) {
+    return apiError(err, 'email-logs-api-delete', 500);
   }
 }

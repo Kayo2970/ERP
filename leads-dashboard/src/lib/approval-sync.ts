@@ -11,7 +11,7 @@
 // the sibling rows out again once the underlying record is actually decided
 // — whichever approver acts first on either surface resolves it everywhere.
 import { readCollection, mutateCollection } from './server-db';
-import { dispatchEmail, wrapInMasterEmailTemplate, findApprovalRecipients } from './email-service';
+import { dispatchEmail, wrapInMasterEmailTemplateForCategory, findApprovalRecipients } from './email-service';
 import { resolveMemberApproverOverride } from './approval-gate';
 import type { ApprovalRequest } from './local-data';
 
@@ -254,7 +254,8 @@ export async function fanOutAutoApproval(opts: FanOutOptions): Promise<ApprovalR
         to: row.targetMemberEmail,
         subject: `Approval requested: ${row.entityTitle}`,
         bodyText: `${entityLabel} "${row.entityTitle}" needs your sign-off as ${row.approverLabel}. Review here: ${targetLink}`,
-        bodyHtml: wrapInMasterEmailTemplate({
+        bodyHtml: await wrapInMasterEmailTemplateForCategory({
+          category: 'APPROVAL_REQUEST',
           pageTitle: `Approval requested: ${row.entityTitle}`,
           headerTitle: 'Approval Requested',
           headerSubtitle: `${entityLabel} sign-off needed`,

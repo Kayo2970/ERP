@@ -1,4 +1,4 @@
-import { dispatchEmail, wrapInMasterEmailTemplate } from './email-service';
+import { dispatchEmail, wrapInMasterEmailTemplateForCategory } from './email-service';
 import { readCollection, mutateCollection } from './server-db';
 import { getAppBaseUrl } from './app-url';
 
@@ -191,7 +191,8 @@ export async function flushTaskEmailDigest(recipientEmail: string) {
     itemsToSend.map(i => `- ${i.title} (Context: ${i.event}, Due: ${i.dueDate})`).join('\n') +
     `\n\nPlease view and acknowledge your tasks using this link:\n${ackUrl}\n\nRegards,\nLEADS Committee Management`;
 
-  const bodyHtml = wrapInMasterEmailTemplate({
+  const bodyHtml = await wrapInMasterEmailTemplateForCategory({
+    category: 'TASK_ASSIGNMENT',
     pageTitle: subject,
     badgeText: `ASSIGNMENT DIGEST (${taskCount} TASK${taskCount === 1 ? '' : 'S'})`,
     badgeColor: '#6366f1',

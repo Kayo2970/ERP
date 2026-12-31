@@ -10,7 +10,9 @@ import {
   flushBufferedEmail,
   cancelBufferedEmail,
   flushAllBufferedEmails,
-  cancelAllBufferedEmails
+  cancelAllBufferedEmails,
+  flushBatchBufferedEmails,
+  cancelBatchBufferedEmails,
 } from '@/lib/email-service';
 import { requireSession } from '@/lib/session';
 import { getAccessLevelSettingsServer, canManageEmailSettings } from '@/lib/permissions-server';
@@ -23,14 +25,18 @@ export async function GET(request: Request) {
     if (!canManageEmailSettings(actor, settings)) {
       return NextResponse.json({ error: 'You do not have permission to view the email queue.' }, { status: 403 });
     }
-    const [bufferedEmails, taskQueues] = await Promise.all([
+    const batchFilter = new URL(request.url).searchParams.get('batch')?.trim() || '';
+    const [allBufferedEmails, taskQueues] = await Promise.all([
       getBufferedEmails(),
       getPendingTaskQueues(),
     ]);
+    const bufferedEmails = batchFilter
+      ? allBufferedEmails.filter((e) => (e.batchName || '').toLowerCase() === batchFilter.toLowerCase())
+      : allBufferedEmails;
     return NextResponse.json({
-      count: bufferedEmails.length + taskQueues.length,
+      count: bufferedEmails.length + (batchFilter ? 0 : taskQueues.length),
       bufferedEmails,
-      queues: taskQueues,
+      queues: batchFilter ? [] : taskQueues,
     });
   } catch (err: any) {
     return apiError(err, 'email-queue-api-get', 500);
@@ -45,8 +51,32 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'You do not have permission to manage the email queue.' }, { status: 403 });
     }
     const body = await request.json();
-    const { id, email, all, only, except } = body;
+    const { id, email, all, only, except, action, batchName } = body;
     const scope = { only: only === 'CERTIFICATE' ? ('CERTIFICATE' as const) : undefined, except: except === 'CERTIFICATE' ? ('CERTIFICATE' as const) : undefined };
+
+    if (action === 'send_batch') {
+      if (typeof batchName !== 'string' || !batchName.trim()) {
+        return NextResponse.json({ error: 'batchName is required for send_batch' }, { status: 400 });
+      }
+      const result = await flushBatchBufferedEmails(batchName.trim());
+      return NextResponse.json({
+        success: true,
+        ...result,
+        message: `Flushed batch "${batchName.trim()}": ${result.sent} sent, ${result.failed} failed`,
+      });
+    }
+
+    if (action === 'cancel_batch') {
+      if (typeof batchName !== 'string' || !batchName.trim()) {
+        return NextResponse.json({ error: 'batchName is required for cancel_batch' }, { status: 400 });
+      }
+      const count = await cancelBatchBufferedEmails(batchName.trim());
+      return NextResponse.json({
+        success: true,
+        count,
+        message: `Cancelled ${count} buffered email(s) in batch "${batchName.trim()}"`,
+      });
+    }
 
     if (all) {
       const [bufferedCount] = await Promise.all([

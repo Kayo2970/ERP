@@ -69,6 +69,9 @@ export interface DbSchema {
   emailChanges: any[];
   accountActivations: any[];
   emailSettings: any[];
+  emailThemes: any[];
+  emailThemeDefaults: any[];
+  emailImages: any[];
   guests: any[];
   budgets: any[];
   incomeSources: any[];
@@ -120,6 +123,9 @@ const EMPTY_DB: DbSchema = {
   emailChanges: [],
   accountActivations: [],
   emailSettings: [],
+  emailThemes: [],
+  emailThemeDefaults: [],
+  emailImages: [],
   guests: [],
   budgets: [],
   incomeSources: [],
@@ -176,6 +182,9 @@ const SEED_DB: DbSchema = {
       updatedAt: new Date().toISOString()
     }
   ],
+  emailThemes: [],
+  emailThemeDefaults: [],
+  emailImages: [],
   guests: initialGuests,
   budgets: initialBudgets,
   incomeSources: initialIncomeSources,

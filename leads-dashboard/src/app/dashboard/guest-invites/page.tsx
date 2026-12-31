@@ -8,8 +8,10 @@ import {
   BookUser,
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Clock,
   Code2,
   Eye,
@@ -17,12 +19,14 @@ import {
   Loader2,
   Mail,
   Monitor,
+  Palette,
   Paperclip,
   RotateCcw,
   Search,
   Send,
   ShieldAlert,
   Smartphone,
+  Sparkles,
   Square,
   Type,
   Users,
@@ -37,11 +41,21 @@ import { ComposedAttachment, filesToAttachments, formatBytes, buildAttachmentNot
 import { MailMergeGrid } from '@/components/mail-merge-grid';
 import { MailMergeRichEditor, type MailMergeRichEditorHandle } from '@/components/mail-merge-rich-editor';
 import { applyMailMerge, findUnknownPlaceholders, htmlToPlainText, isValidEmail, plainTextToHtml } from '@/lib/mail-merge';
+import { SAFE_EMAIL_FONT_STACKS, type EmailTheme, type EmailThemeFooterStyle, type EmailThemeHeaderStyle } from '@/lib/email-themes';
+import { GreetingCardComposer } from '@/components/greeting-card-composer';
 
-type ComposeMode = 'rich' | 'plain' | 'html';
+type ComposeMode = 'rich' | 'plain' | 'html' | 'card';
 type PreviewRenderMode = 'rendered' | 'plaintext';
 type PreviewViewport = 'desktop' | 'mobile';
 type SendMode = 'now' | 'later';
+
+interface AppliedGreetingCard {
+  html: string;
+  previewHtml: string;
+  plainText: string;
+  includeFooter: boolean;
+  slices: Array<{ cid: string; filename: string; contentType: string; contentBase64: string }>;
+}
 
 const DRAFT_STORAGE_KEY = 'erp:mail-merge-draft:v1';
 const DEFAULT_COLUMNS = ['name', 'email'];
@@ -59,6 +73,9 @@ interface MailMergeDraft {
   sendMode: SendMode;
   sendAt: string;
   unsubscribeFooter: boolean;
+  batchName?: string;
+  selectedThemeId?: string;
+  themeOverrides?: Partial<EmailTheme>;
   savedAt: number;
 }
 
@@ -114,6 +131,25 @@ export default function GuestInvitesPage() {
   const [isProcessingAttachments, setIsProcessingAttachments] = useState(false);
   const [attachmentError, setAttachmentError] = useState('');
 
+  // Batch name, themes & one-time overrides, greeting card mode
+  const [batchName, setBatchName] = useState('');
+  const [themes, setThemes] = useState<EmailTheme[]>([]);
+  const [selectedThemeId, setSelectedThemeId] = useState('');
+  const [themeOverrides, setThemeOverrides] = useState<Partial<EmailTheme>>({});
+  const [showOverrides, setShowOverrides] = useState(false);
+  const [cardSpec, setCardSpec] = useState<any>(undefined);
+  const [appliedCard, setAppliedCard] = useState<AppliedGreetingCard | null>(null);
+
+  const updateOverride = <K extends keyof EmailTheme>(key: K, value: EmailTheme[K] | undefined) => {
+    setThemeOverrides((prev) => {
+      const next = { ...prev };
+      if (value === undefined || value === '') delete next[key];
+      else next[key] = value;
+      return next;
+    });
+  };
+  const overrideCount = Object.keys(themeOverrides).length;
+
   useEffect(() => {
     const savedUser = localStorage.getItem('user');
     if (savedUser) {
@@ -134,7 +170,7 @@ export default function GuestInvitesPage() {
         if (Array.isArray(parsed.rows) && parsed.rows.length > 0) setRows(parsed.rows);
         if (typeof parsed.subject === 'string') setSubject(parsed.subject);
         if (typeof parsed.body === 'string') setBody(parsed.body);
-        if (parsed.composeMode === 'rich' || parsed.composeMode === 'plain' || parsed.composeMode === 'html') {
+        if (parsed.composeMode === 'rich' || parsed.composeMode === 'plain' || parsed.composeMode === 'html' || parsed.composeMode === 'card') {
           setComposeMode(parsed.composeMode);
         }
         if (typeof parsed.badgeOption === 'string') setBadgeOption(parsed.badgeOption);
@@ -143,6 +179,9 @@ export default function GuestInvitesPage() {
         if (parsed.sendMode === 'now' || parsed.sendMode === 'later') setSendMode(parsed.sendMode);
         if (typeof parsed.sendAt === 'string') setSendAt(parsed.sendAt);
         if (typeof parsed.unsubscribeFooter === 'boolean') setUnsubscribeFooter(parsed.unsubscribeFooter);
+        if (typeof parsed.batchName === 'string') setBatchName(parsed.batchName);
+        if (typeof parsed.selectedThemeId === 'string') setSelectedThemeId(parsed.selectedThemeId);
+        if (parsed.themeOverrides && typeof parsed.themeOverrides === 'object') setThemeOverrides(parsed.themeOverrides);
         if (typeof parsed.savedAt === 'number') setDraftSavedAt(parsed.savedAt);
         setHasSavedDraft(true);
       }
@@ -157,6 +196,12 @@ export default function GuestInvitesPage() {
       setMembers(getMembers());
     };
     refreshDirectory();
+    fetch('/api/email/themes', { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.themes)) setThemes(data.themes);
+      })
+      .catch(() => {});
     window.addEventListener('leads-data-sync', refreshDirectory);
     window.addEventListener('storage', refreshDirectory);
     return () => {
@@ -189,6 +234,9 @@ export default function GuestInvitesPage() {
           sendMode,
           sendAt,
           unsubscribeFooter,
+          batchName,
+          selectedThemeId,
+          themeOverrides,
           savedAt: now,
         };
         localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
@@ -212,6 +260,9 @@ export default function GuestInvitesPage() {
     sendMode,
     sendAt,
     unsubscribeFooter,
+    batchName,
+    selectedThemeId,
+    themeOverrides,
     hasSavedDraft,
   ]);
 
@@ -232,6 +283,11 @@ export default function GuestInvitesPage() {
     setSendMode('now');
     setSendAt('');
     setUnsubscribeFooter(false);
+    setBatchName('');
+    setSelectedThemeId('');
+    setThemeOverrides({});
+    setCardSpec(undefined);
+    setAppliedCard(null);
     setAttachments([]);
     setAttachmentError('');
     setHasSavedDraft(false);
@@ -363,10 +419,12 @@ export default function GuestInvitesPage() {
   // Compose mode switching with clean plain <-> HTML conversion
   const handleComposeModeChange = (nextMode: ComposeMode) => {
     if (nextMode === composeMode) return;
-    if (composeMode === 'plain' && (nextMode === 'rich' || nextMode === 'html')) {
-      setBody((prev) => plainTextToHtml(prev));
-    } else if ((composeMode === 'rich' || composeMode === 'html') && nextMode === 'plain') {
-      setBody((prev) => htmlToPlainText(prev));
+    if (nextMode !== 'card' && composeMode !== 'card') {
+      if (composeMode === 'plain' && (nextMode === 'rich' || nextMode === 'html')) {
+        setBody((prev) => plainTextToHtml(prev));
+      } else if ((composeMode === 'rich' || composeMode === 'html') && nextMode === 'plain') {
+        setBody((prev) => htmlToPlainText(prev));
+      }
     }
     setComposeMode(nextMode);
   };
@@ -446,12 +504,13 @@ export default function GuestInvitesPage() {
     [body, composeMode]
   );
 
+  const isCardMode = composeMode === 'card';
   const scheduleValid = sendMode === 'now' || (Boolean(sendAt) && !Number.isNaN(Date.parse(sendAt)) && Date.parse(sendAt) > Date.now());
   const canSend =
     !isSending &&
     validRecipients.length > 0 &&
     subject.trim().length > 0 &&
-    (body.trim().length > 0 || bodyPlainEquivalent.trim().length > 0) &&
+    (isCardMode ? appliedCard !== null : body.trim().length > 0 || bodyPlainEquivalent.trim().length > 0) &&
     scheduleValid;
 
   const handleConfirmSend = async () => {
@@ -472,17 +531,49 @@ export default function GuestInvitesPage() {
     });
 
     const resolvedBadgeText = resolveBadgeText();
-    const payloadAttachments = attachments.map(({ filename, contentBase64, contentType }) => ({
+    const baseAttachments = attachments.map(({ filename, contentBase64, contentType }) => ({
       filename,
       contentBase64,
       contentType,
     }));
-    const bodyIsHtml = composeMode !== 'plain';
+    const useCard = composeMode === 'card' && appliedCard !== null;
+    const payloadAttachments = useCard
+      ? [
+          ...baseAttachments,
+          ...appliedCard.slices.map(({ filename, contentBase64, contentType, cid }) => ({
+            filename,
+            contentBase64,
+            contentType,
+            cid,
+          })),
+        ]
+      : baseAttachments;
+    const bodyIsHtml = useCard || composeMode !== 'plain';
+    const effectiveOverrides: Partial<EmailTheme> | undefined = useCard
+      ? {
+          ...themeOverrides,
+          headerStyle: 'hidden',
+          footerStyle: appliedCard.includeFooter
+            ? themeOverrides.footerStyle && themeOverrides.footerStyle !== 'hidden'
+              ? themeOverrides.footerStyle
+              : 'beige'
+            : 'hidden',
+          showAutomatedNotice: false,
+          showOwnershipLine: false,
+        }
+      : overrideCount > 0
+        ? themeOverrides
+        : undefined;
+    const trimmedBatchName = batchName.trim();
 
     for (const recipient of validRecipients) {
       const mergedSubject = applyMailMerge(subject, recipient);
-      const mergedBody = applyMailMerge(body, recipient);
-      const mergedPlain = bodyIsHtml ? htmlToPlainText(mergedBody) || mergedBody : mergedBody;
+      const mergedBody = useCard ? appliedCard.html : applyMailMerge(body, recipient);
+      const mergedPlain = useCard
+        ? appliedCard.plainText || 'Greeting card'
+        : bodyIsHtml
+          ? htmlToPlainText(mergedBody) || mergedBody
+          : mergedBody;
 
       try {
         const res = await fetch('/api/email/send', {
@@ -498,6 +589,10 @@ export default function GuestInvitesPage() {
             badgeText: resolvedBadgeText,
             background: backgroundChoiceFor(bgPick),
             attachments: payloadAttachments,
+            ...(selectedThemeId ? { themeId: selectedThemeId } : {}),
+            ...(effectiveOverrides ? { themeOverrides: effectiveOverrides } : {}),
+            ...(useCard ? { isGreetingCard: true } : {}),
+            ...(trimmedBatchName ? { batchName: trimmedBatchName } : {}),
             ...(sendAtIso ? { sendAt: sendAtIso } : {}),
             unsubscribeFooter,
           }),
@@ -548,7 +643,35 @@ export default function GuestInvitesPage() {
 
   const mergedPreviewSubject = previewRecipient ? applyMailMerge(subject, previewRecipient) : subject;
   const mergedPreviewBody = previewRecipient ? applyMailMerge(body, previewRecipient) : body;
-  const mergedPreviewPlain = composeMode === 'plain' ? mergedPreviewBody : htmlToPlainText(mergedPreviewBody);
+  const mergedPreviewPlain =
+    composeMode === 'card'
+      ? appliedCard?.plainText || '(apply a greeting card first)'
+      : composeMode === 'plain'
+        ? mergedPreviewBody
+        : htmlToPlainText(mergedPreviewBody);
+
+  // Visible selectable picker items for Select All (never touches filtered-out/hidden entries)
+  const visiblePickerKeys =
+    pickerTab === 'guests'
+      ? filteredDirectoryGuests
+          .filter((g) => !existingEmailSet.has((g.email || '').trim().toLowerCase()))
+          .map((g) => `guests:${g.id}`)
+      : filteredMembers
+          .filter((m) => !existingEmailSet.has((m.email || '').trim().toLowerCase()))
+          .map((m) => `members:${m.id}`);
+  const allVisibleSelected =
+    visiblePickerKeys.length > 0 && visiblePickerKeys.every((k) => pickerSelectedIds.has(k));
+  const toggleSelectAllVisible = () => {
+    setPickerSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        visiblePickerKeys.forEach((k) => next.delete(k));
+      } else {
+        visiblePickerKeys.forEach((k) => next.add(k));
+      }
+      return next;
+    });
+  };
 
   return (
     <div className="p-6 md:p-8 space-y-6">
@@ -714,6 +837,175 @@ export default function GuestInvitesPage() {
 
               <EmailBackgroundPicker value={bgPick} onChange={setBgPick} disabled={isSending} />
 
+              {/* Theme selector & one-time overrides */}
+              <div className="space-y-2 rounded-2xl border border-theme-card-border bg-theme-background/30 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-1.5 text-[11px] font-semibold text-theme-text-primary">
+                    <Palette className="h-3.5 w-3.5 text-accent" />
+                    Email Theme
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowOverrides((v) => !v)}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-theme-card-border bg-theme-background/50 px-2 py-0.5 text-[10px] font-semibold text-theme-text-secondary hover:text-theme-text-primary"
+                  >
+                    One-time overrides{overrideCount > 0 ? ` (${overrideCount})` : ''}
+                    {showOverrides ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                  </button>
+                </div>
+
+                <select
+                  value={selectedThemeId}
+                  onChange={(e) => setSelectedThemeId(e.target.value)}
+                  className="w-full rounded-xl border border-theme-card-border bg-theme-background/50 px-3 py-2 text-xs text-theme-text-primary focus:border-accent focus:outline-none"
+                >
+                  <option value="">Default for category</option>
+                  {themes.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}{t.builtIn ? ' (Built-in)' : ''}
+                    </option>
+                  ))}
+                </select>
+
+                {showOverrides && (
+                  <div className="space-y-2.5 border-t border-theme-border/20 pt-2.5 text-[11px]">
+                    <p className="text-[10px] text-theme-text-secondary">
+                      Applies only to this send — saved theme defaults are never changed.
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-1">
+                        <span className="text-theme-text-secondary">Header style</span>
+                        <select
+                          value={themeOverrides.headerStyle ?? ''}
+                          onChange={(e) =>
+                            updateOverride('headerStyle', (e.target.value || undefined) as EmailThemeHeaderStyle | undefined)
+                          }
+                          className="w-full rounded-lg border border-theme-card-border bg-theme-background/60 px-2 py-1 text-[11px] text-theme-text-primary"
+                        >
+                          <option value="">Theme default</option>
+                          <option value="branded">Branded</option>
+                          <option value="banner">Banner</option>
+                          <option value="minimal">Minimal</option>
+                          <option value="hidden">Hidden</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-theme-text-secondary">Footer style</span>
+                        <select
+                          value={themeOverrides.footerStyle ?? ''}
+                          onChange={(e) =>
+                            updateOverride('footerStyle', (e.target.value || undefined) as EmailThemeFooterStyle | undefined)
+                          }
+                          className="w-full rounded-lg border border-theme-card-border bg-theme-background/60 px-2 py-1 text-[11px] text-theme-text-primary"
+                        >
+                          <option value="">Theme default</option>
+                          <option value="light">Light</option>
+                          <option value="match_header">Match header</option>
+                          <option value="beige">Beige</option>
+                          <option value="hidden">Hidden</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-theme-text-secondary">Title bar color</span>
+                        <input
+                          type="color"
+                          value={themeOverrides.titleBarBg ?? '#0f172a'}
+                          onChange={(e) => updateOverride('titleBarBg', e.target.value)}
+                          className="h-7 w-full cursor-pointer rounded-lg border border-theme-card-border bg-transparent"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-theme-text-secondary">Accent color</span>
+                        <input
+                          type="color"
+                          value={themeOverrides.accentColor ?? '#38bdf8'}
+                          onChange={(e) => updateOverride('accentColor', e.target.value)}
+                          className="h-7 w-full cursor-pointer rounded-lg border border-theme-card-border bg-transparent"
+                        />
+                      </label>
+                      <label className="col-span-2 space-y-1">
+                        <span className="text-theme-text-secondary">Font</span>
+                        <select
+                          value={themeOverrides.fontFamily ?? ''}
+                          onChange={(e) => updateOverride('fontFamily', e.target.value || undefined)}
+                          className="w-full rounded-lg border border-theme-card-border bg-theme-background/60 px-2 py-1 text-[11px] text-theme-text-primary"
+                        >
+                          <option value="">Theme default</option>
+                          {SAFE_EMAIL_FONT_STACKS.map((f) => (
+                            <option key={f.value} value={f.value}>
+                              {f.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-theme-text-secondary">Font size (px)</span>
+                        <input
+                          type="number"
+                          min={11}
+                          max={22}
+                          value={themeOverrides.fontSize ?? ''}
+                          placeholder="Default"
+                          onChange={(e) => updateOverride('fontSize', e.target.value ? Number(e.target.value) : undefined)}
+                          className="w-full rounded-lg border border-theme-card-border bg-theme-background/60 px-2 py-1 text-[11px] text-theme-text-primary"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-theme-text-secondary">Max width (px)</span>
+                        <input
+                          type="number"
+                          min={400}
+                          max={900}
+                          value={themeOverrides.maxWidth ?? ''}
+                          placeholder="Default"
+                          onChange={(e) => updateOverride('maxWidth', e.target.value ? Number(e.target.value) : undefined)}
+                          className="w-full rounded-lg border border-theme-card-border bg-theme-background/60 px-2 py-1 text-[11px] text-theme-text-primary"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex flex-wrap gap-3 pt-1">
+                      <label className="flex cursor-pointer items-center gap-1.5 text-theme-text-secondary">
+                        <input
+                          type="checkbox"
+                          checked={themeOverrides.plainMessageStyle ?? false}
+                          onChange={(e) => updateOverride('plainMessageStyle', e.target.checked)}
+                          className="accent-accent"
+                        />
+                        Plain message style
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-1.5 text-theme-text-secondary">
+                        <input
+                          type="checkbox"
+                          checked={themeOverrides.showAutomatedNotice ?? true}
+                          onChange={(e) => updateOverride('showAutomatedNotice', e.target.checked)}
+                          className="accent-accent"
+                        />
+                        Automated notice
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-1.5 text-theme-text-secondary">
+                        <input
+                          type="checkbox"
+                          checked={themeOverrides.showOwnershipLine ?? true}
+                          onChange={(e) => updateOverride('showOwnershipLine', e.target.checked)}
+                          className="accent-accent"
+                        />
+                        Ownership line
+                      </label>
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => setThemeOverrides({})}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-theme-card-border px-2 py-1 text-[10px] font-semibold text-theme-text-secondary hover:text-theme-text-primary"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        Reset overrides
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Subject with clickable {{column}} chips */}
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -775,10 +1067,19 @@ export default function GuestInvitesPage() {
                       >
                         <Code2 className="h-3 w-3" /> HTML
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => handleComposeModeChange('card')}
+                        className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer flex items-center gap-1 transition-all ${
+                          composeMode === 'card' ? 'bg-accent text-white' : 'text-theme-text-secondary hover:text-theme-text-primary'
+                        }`}
+                      >
+                        <Sparkles className="h-3 w-3" /> Greeting Card
+                      </button>
                     </div>
                   </div>
 
-                  {attachments.length > 0 && (
+                  {attachments.length > 0 && composeMode !== 'card' && (
                     <button
                       type="button"
                       onClick={handleInsertAttachmentNote}
@@ -790,7 +1091,42 @@ export default function GuestInvitesPage() {
                   )}
                 </div>
 
-                {composeMode === 'rich' ? (
+                {composeMode === 'card' ? (
+                  <div className="space-y-2.5">
+                    {appliedCard && (
+                      <div className="flex items-center justify-between gap-2 rounded-xl border border-success/30 bg-success/10 px-3 py-2 text-xs text-theme-text-primary">
+                        <span className="flex items-center gap-1.5 font-medium">
+                          <CheckCircle2 className="h-4 w-4 shrink-0 text-success" />
+                          Greeting card applied ({appliedCard.slices.length} inline slice{appliedCard.slices.length === 1 ? '' : 's'})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setViewTab('preview')}
+                          disabled={validRecipients.length === 0}
+                          className="cursor-pointer rounded-lg bg-accent px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-40"
+                        >
+                          Preview
+                        </button>
+                      </div>
+                    )}
+                    <GreetingCardComposer
+                      compact
+                      value={cardSpec}
+                      onChange={setCardSpec}
+                      onApply={(res) => {
+                        setCardSpec(res.spec);
+                        setAppliedCard({
+                          html: res.html,
+                          previewHtml: res.previewHtml,
+                          plainText: res.plainText,
+                          includeFooter: res.includeFooter,
+                          slices: res.slices,
+                        });
+                        setResultMsg({ type: 'success', text: 'Greeting card ready! Preview it or send when ready.' });
+                      }}
+                    />
+                  </div>
+                ) : composeMode === 'rich' ? (
                   <MailMergeRichEditor
                     ref={richEditorRef}
                     value={body}
@@ -921,6 +1257,17 @@ export default function GuestInvitesPage() {
                   </div>
                 )}
 
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-medium text-theme-text-secondary">Batch name (optional)</span>
+                  <input
+                    type="text"
+                    value={batchName}
+                    onChange={(e) => setBatchName(e.target.value)}
+                    placeholder="e.g. New Year 2027 - Alumni"
+                    className="w-full px-3 py-2 bg-theme-background/50 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent"
+                  />
+                </label>
+
                 <label className="flex items-center gap-2 text-xs text-theme-text-secondary cursor-pointer select-none pt-1 border-t border-theme-border/20">
                   <input
                     type="checkbox"
@@ -1027,11 +1374,14 @@ export default function GuestInvitesPage() {
                       title="Guest invite preview"
                       subject={mergedPreviewSubject}
                       bodyText={mergedPreviewPlain}
-                      bodyHtml={composeMode !== 'plain' ? mergedPreviewBody : undefined}
-                      bodyIsHtml={composeMode !== 'plain'}
+                      bodyHtml={composeMode !== 'plain' && composeMode !== 'card' ? mergedPreviewBody : undefined}
+                      bodyIsHtml={composeMode !== 'plain' && composeMode !== 'card'}
                       category="GUEST_INVITE"
                       badgeText={resolveBadgeText()}
                       background={backgroundChoiceFor(bgPick)}
+                      themeId={selectedThemeId || undefined}
+                      themeOverrides={overrideCount > 0 ? themeOverrides : undefined}
+                      rawHtml={composeMode === 'card' && appliedCard ? appliedCard.previewHtml : undefined}
                       className="w-full h-[460px] rounded-2xl border border-theme-border/30 bg-slate-200"
                     />
                   </div>
@@ -1203,6 +1553,35 @@ export default function GuestInvitesPage() {
                 }
                 className="w-full bg-transparent border-0 focus:outline-none focus:ring-0 text-xs text-theme-text-primary placeholder-theme-text-secondary"
               />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 px-1 text-[11px] text-theme-text-secondary">
+              <span>
+                Showing{' '}
+                <strong className="text-theme-text-primary">
+                  {pickerTab === 'guests' ? filteredDirectoryGuests.length : filteredMembers.length}
+                </strong>{' '}
+                matching {pickerTab === 'guests' ? 'guest' : 'member'}
+                {(pickerTab === 'guests' ? filteredDirectoryGuests.length : filteredMembers.length) === 1 ? '' : 's'}
+                {visiblePickerKeys.length > 0 && ` (${visiblePickerKeys.length} selectable)`}
+              </span>
+              {visiblePickerKeys.length > 0 && (
+                <button
+                  type="button"
+                  onClick={toggleSelectAllVisible}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-accent/30 bg-accent/15 px-2.5 py-1 text-[11px] font-semibold text-accent transition hover:bg-accent/25"
+                >
+                  {allVisibleSelected ? (
+                    <>
+                      <Square className="h-3.5 w-3.5" /> Deselect all
+                    </>
+                  ) : (
+                    <>
+                      <CheckSquare className="h-3.5 w-3.5" /> Select all ({visiblePickerKeys.length})
+                    </>
+                  )}
+                </button>
+              )}
             </div>
 
             <div className="flex-1 overflow-y-auto space-y-1.5 min-h-[12rem]">

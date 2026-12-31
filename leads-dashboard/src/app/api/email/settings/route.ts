@@ -40,6 +40,14 @@ export async function POST(request: Request) {
         ? { enabled: bg.enabled !== false, storageKey: bg.storageKey, blur: clampBlur(bg.blur) }
         : undefined;
     }
+    if ('sendDelayMinutes' in newSettings) {
+      const n = Number(newSettings.sendDelayMinutes);
+      newSettings.sendDelayMinutes = Number.isFinite(n) ? Math.min(1440, Math.max(0, Math.round(n))) : 10;
+    }
+    if ('pacingMs' in newSettings) {
+      const n = Number(newSettings.pacingMs);
+      newSettings.pacingMs = Number.isFinite(n) ? Math.min(30000, Math.max(0, Math.round(n))) : 0;
+    }
     const updated = await updateEmailSettings(newSettings, actorName || 'Super User');
     return NextResponse.json(updated);
   } catch (err: any) {

@@ -33,9 +33,22 @@ import {
   Paperclip,
   Loader2,
   Award,
-  CalendarClock
+  CalendarClock,
+  Palette,
+  Image as ImageIcon,
+  RotateCcw,
+  Trash2,
+  Layers
 } from 'lucide-react';
 import { EmailSettings, EmailLog } from '@/lib/email-service';
+import { ThemeDesigner } from '@/components/theme-designer';
+import { EmailImageLibrary } from '@/components/email-image-library';
+
+type ExtendedEmailSettings = EmailSettings & {
+  sendDelayMinutes?: number;
+  pacingMs?: number;
+};
+type ExtendedEmailLog = EmailLog & { batchName?: string };
 import { canManageEmailSettings } from '@/lib/permissions';
 import { ConfirmModal } from '@/components/ui/confirm-modal';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -97,17 +110,18 @@ interface BufferedEmailItem {
   remainingSeconds: number;
   hasAttachments: boolean;
   attachmentCount: number;
+  batchName?: string;
 }
 
 export default function EmailManagementPage() {
   const [user, setUser] = useState<any>(null);
-  const [activeTab, setActiveTab] = useState<'outbox' | 'queue' | 'certificates' | 'composer' | 'settings'>('outbox');
+  const [activeTab, setActiveTab] = useState<'outbox' | 'queue' | 'certificates' | 'composer' | 'themes' | 'images' | 'settings'>('outbox');
   const [certSchedules, setCertSchedules] = useState<CertScheduleItem[]>([]);
   const [passSchedules, setPassSchedules] = useState<PassScheduleItem[]>([]);
   const [isCancellingSchedule, setIsCancellingSchedule] = useState<string | null>(null);
 
   // Email Settings Form State
-  const [settings, setSettings] = useState<EmailSettings>({
+  const [settings, setSettings] = useState<ExtendedEmailSettings>({
     id: 'default',
     provider: 'gmail',
     smtpHost: 'smtp.gmail.com',
@@ -118,6 +132,8 @@ export default function EmailManagementPage() {
     fromName: 'LEADS Next Gen Centre',
     fromEmail: 'leads@msruas.ac.in',
     replyTo: 'leads@msruas.ac.in',
+    sendDelayMinutes: 10,
+    pacingMs: 0,
   });
   const [showPassword, setShowPassword] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
@@ -163,6 +179,8 @@ export default function EmailManagementPage() {
   const [pendingQueues, setPendingQueues] = useState<PendingQueueItem[]>([]);
   const [bufferedEmails, setBufferedEmails] = useState<BufferedEmailItem[]>([]);
   const [isFlushingQueue, setIsFlushingQueue] = useState<string | null>(null);
+  const [queueBatchFilter, setQueueBatchFilter] = useState('');
+  const [isMutatingLog, setIsMutatingLog] = useState<string | null>(null);
 
   // Toast notifications
   const [toastMsg, setToastMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -404,6 +422,80 @@ export default function EmailManagementPage() {
       triggerToast('error', err?.message || 'Error cancelling email');
     } finally {
       setIsCancellingQueue(null);
+    }
+  };
+
+  const handleRetryLog = async (id?: string) => {
+    setIsMutatingLog(id || 'RETRY_ALL');
+    try {
+      const payload = id ? { action: 'retry', id } : { action: 'retry_all_failed' };
+      const res = await fetch('/api/email/logs', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      const allFailed = data.failed > 0 && !data.sent;
+      if (res.ok && data.success !== false && !allFailed) {
+        triggerToast('success', data.message || (id ? 'Email queued for retry.' : 'Failed emails queued for retry.'));
+      } else {
+        triggerToast('error', data.error || data.message || 'Could not retry email(s).');
+      }
+      if (res.ok) {
+        fetchLogs();
+        fetchQueues();
+      }
+    } catch (err: any) {
+      triggerToast('error', err?.message || 'Error retrying email(s).');
+    } finally {
+      setIsMutatingLog(null);
+    }
+  };
+
+  const handleDeleteLog = async (id?: string) => {
+    const promptMsg = id
+      ? 'Delete this email history entry?'
+      : 'Clear ALL email history logs? This cannot be undone.';
+    if (!window.confirm(promptMsg)) return;
+    setIsMutatingLog(id || 'CLEAR_ALL');
+    try {
+      const url = id ? `/api/email/logs?id=${encodeURIComponent(id)}` : '/api/email/logs?all=true';
+      const res = await fetch(url, { method: 'DELETE', headers: authHeaders() });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        triggerToast('success', data.message || (id ? 'Log entry deleted.' : 'Email history cleared.'));
+        if (id && selectedLog?.id === id) setSelectedLog(null);
+        fetchLogs();
+      } else {
+        triggerToast('error', data.error || 'Could not delete log entry.');
+      }
+    } catch (err: any) {
+      triggerToast('error', err?.message || 'Error deleting log entry.');
+    } finally {
+      setIsMutatingLog(null);
+    }
+  };
+
+  const handleBatchAction = async (action: 'send_batch' | 'cancel_batch', batchName: string) => {
+    setIsFlushingQueue(`${action}:${batchName}`);
+    try {
+      const res = await fetch('/api/email/queue', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ action, batchName }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        triggerToast('success', data.message || (action === 'send_batch' ? `Dispatched batch "${batchName}".` : `Cancelled batch "${batchName}".`));
+        fetchQueues();
+        fetchLogs();
+      } else {
+        triggerToast('error', data.error || `Could not complete ${action} for batch "${batchName}".`);
+      }
+    } catch (err: any) {
+      triggerToast('error', err?.message || 'Error updating batch.');
+    } finally {
+      setIsFlushingQueue(null);
     }
   };
 
@@ -817,6 +909,30 @@ export default function EmailManagementPage() {
           Compose Broadcast
         </button>
 
+        <button
+          onClick={() => setActiveTab('themes')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl transition-all cursor-pointer ${
+            activeTab === 'themes'
+              ? 'bg-accent text-white shadow-md shadow-accent/20'
+              : 'text-theme-text-secondary hover:bg-theme-border/20'
+          }`}
+        >
+          <Palette className="h-4 w-4" />
+          Themes
+        </button>
+
+        <button
+          onClick={() => setActiveTab('images')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl transition-all cursor-pointer ${
+            activeTab === 'images'
+              ? 'bg-accent text-white shadow-md shadow-accent/20'
+              : 'text-theme-text-secondary hover:bg-theme-border/20'
+          }`}
+        >
+          <ImageIcon className="h-4 w-4" />
+          Image Library
+        </button>
+
         {isSuperUser && (
           <button
             onClick={() => {
@@ -847,13 +963,35 @@ export default function EmailManagementPage() {
               <p className="text-xs text-theme-text-secondary">Comprehensive history of every email notification, OTP, task digest, and announcement dispatched.</p>
             </div>
 
-            <button
-              onClick={() => fetchLogs()}
-              className="px-3 py-1.5 bg-theme-border/20 hover:bg-theme-border/40 text-theme-text-primary text-xs font-semibold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 shrink-0"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Refresh Outbox Logs
-            </button>
+            <div className="flex items-center gap-2 flex-wrap shrink-0">
+              {failedCount > 0 && (
+                <button
+                  onClick={() => handleRetryLog()}
+                  disabled={Boolean(isMutatingLog)}
+                  className="px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-400 border border-amber-500/30 text-xs font-semibold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Retry All Failed ({failedCount})
+                </button>
+              )}
+              {totalLogs > 0 && (
+                <button
+                  onClick={() => handleDeleteLog()}
+                  disabled={Boolean(isMutatingLog)}
+                  className="px-3 py-1.5 bg-danger/15 hover:bg-danger/25 text-danger border border-danger/30 text-xs font-semibold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Clear History
+                </button>
+              )}
+              <button
+                onClick={() => fetchLogs()}
+                className="px-3 py-1.5 bg-theme-border/20 hover:bg-theme-border/40 text-theme-text-primary text-xs font-semibold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 shrink-0"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Refresh Outbox Logs
+              </button>
+            </div>
           </div>
 
           {/* Outbox Metrics Cards */}
@@ -887,7 +1025,7 @@ export default function EmailManagementPage() {
                 type="text"
                 value={logSearchQuery}
                 onChange={e => setLogSearchQuery(e.target.value)}
-                placeholder="Search recipient email, subject line, category..."
+                placeholder="Search recipient, subject, category, batch name..."
                 className="w-full pl-9 pr-3 py-2 bg-theme-background/40 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent"
               />
             </div>
@@ -974,20 +1112,49 @@ export default function EmailManagementPage() {
                       <td className="p-3.5 font-semibold text-theme-text-primary">{log.to}</td>
                       <td className="p-3.5 max-w-xs truncate font-medium">{log.subject}</td>
                       <td className="p-3.5">
-                        <span className="px-2 py-0.5 bg-accent/10 text-accent rounded-md font-mono text-[10px]">
-                          {log.category}
-                        </span>
+                        <div className="flex flex-col gap-1 items-start">
+                          <span className="px-2 py-0.5 bg-accent/10 text-accent rounded-md font-mono text-[10px]">
+                            {log.category}
+                          </span>
+                          {(log as ExtendedEmailLog).batchName && (
+                            <span className="px-2 py-0.5 bg-purple-500/10 text-purple-400 rounded-md text-[10px] font-semibold inline-flex items-center gap-1">
+                              <Layers className="h-2.5 w-2.5" />
+                              {(log as ExtendedEmailLog).batchName}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="p-3.5 text-theme-text-secondary text-[11px] whitespace-nowrap">
                         {new Date(log.sentAt).toLocaleString()}
                       </td>
-                      <td className="p-3.5 text-right">
-                        <button
-                          onClick={() => setSelectedLog(log)}
-                          className="px-2.5 py-1 bg-accent/15 hover:bg-accent/25 text-accent text-[11px] font-bold rounded-lg border border-accent/20 transition-all cursor-pointer"
-                        >
-                          Inspect Payload
-                        </button>
+                      <td className="p-3.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          {log.status === 'FAILED' && (
+                            <button
+                              onClick={() => handleRetryLog(log.id)}
+                              disabled={isMutatingLog === log.id}
+                              className="px-2.5 py-1 bg-amber-500/15 hover:bg-amber-500/25 text-amber-400 text-[11px] font-bold rounded-lg border border-amber-500/30 transition-all cursor-pointer disabled:opacity-50 inline-flex items-center gap-1"
+                              title="Retry failed email"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              Retry
+                            </button>
+                          )}
+                          <button
+                            onClick={() => setSelectedLog(log)}
+                            className="px-2.5 py-1 bg-accent/15 hover:bg-accent/25 text-accent text-[11px] font-bold rounded-lg border border-accent/20 transition-all cursor-pointer"
+                          >
+                            Inspect
+                          </button>
+                          <button
+                            onClick={() => handleDeleteLog(log.id)}
+                            disabled={isMutatingLog === log.id}
+                            className="p-1.5 text-danger hover:bg-danger/15 rounded-lg transition-all cursor-pointer disabled:opacity-50"
+                            title="Delete history entry"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -1080,20 +1247,69 @@ export default function EmailManagementPage() {
           ) : (
             <div className="space-y-6">
               {/* SECTION 1: BUFFERED OUTGOING EMAILS */}
-              {otherBuffered.length > 0 && (
+              {otherBuffered.length > 0 && (() => {
+                const q = queueBatchFilter.trim().toLowerCase();
+                const visibleBuffered = q
+                  ? otherBuffered.filter(b =>
+                      (b.batchName || '').toLowerCase().includes(q) ||
+                      (b.to || '').toLowerCase().includes(q) ||
+                      (b.subject || '').toLowerCase().includes(q)
+                    )
+                  : otherBuffered;
+                const batchCounts = new Map<string, number>();
+                for (const b of otherBuffered) {
+                  if (b.batchName) batchCounts.set(b.batchName, (batchCounts.get(b.batchName) || 0) + 1);
+                }
+                const batches = Array.from(batchCounts.entries());
+                return (
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between border-b border-theme-border/20 pb-2">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-theme-border/20 pb-2">
                     <span className="text-xs font-bold uppercase tracking-wider text-theme-text-secondary flex items-center gap-2">
                       <Mail className="h-3.5 w-3.5 text-accent" />
-                      Buffered Outgoing Emails ({otherBuffered.length})
+                      Buffered Outgoing Emails ({visibleBuffered.length})
                     </span>
-                    <span className="text-[11px] text-theme-text-secondary">
-                      Auto-sending when timer reaches 00m:00s
-                    </span>
+                    <div className="relative w-full sm:w-64">
+                      <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-theme-text-secondary" />
+                      <input
+                        type="text"
+                        value={queueBatchFilter}
+                        onChange={e => setQueueBatchFilter(e.target.value)}
+                        placeholder="Filter by batch name, recipient..."
+                        className="w-full pl-8 pr-3 py-1.5 bg-theme-background/40 border border-theme-card-border rounded-xl text-[11px] text-theme-text-primary focus:outline-none focus:border-accent"
+                      />
+                    </div>
                   </div>
 
+                  {batches.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {batches.map(([bName, count]) => (
+                        <div key={bName} className="flex items-center gap-2 px-3 py-1.5 bg-purple-500/10 border border-purple-500/25 rounded-xl text-[11px]">
+                          <Layers className="h-3.5 w-3.5 text-purple-400" />
+                          <span className="font-bold text-theme-text-primary">{bName}</span>
+                          <span className="text-theme-text-secondary">({count})</span>
+                          <button
+                            type="button"
+                            onClick={() => handleBatchAction('send_batch', bName)}
+                            disabled={Boolean(isFlushingQueue)}
+                            className="px-2 py-0.5 bg-accent hover:bg-primary-light text-white rounded-md font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            Send Batch
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleBatchAction('cancel_batch', bName)}
+                            disabled={Boolean(isFlushingQueue)}
+                            className="px-2 py-0.5 bg-danger/15 hover:bg-danger/25 text-danger border border-danger/30 rounded-md font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            Cancel Batch
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   <div className="space-y-3">
-                    {otherBuffered.map(b => (
+                    {visibleBuffered.map(b => (
                       <div key={b.id} className="p-5 bg-theme-background/30 border border-theme-card-border rounded-2xl space-y-3">
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-theme-border/20 pb-3">
                           <div className="space-y-1">
@@ -1102,6 +1318,11 @@ export default function EmailManagementPage() {
                               <span className="px-2 py-0.5 bg-accent/10 text-accent rounded-md font-mono text-[10px]">
                                 {b.category}
                               </span>
+                              {b.batchName && (
+                                <span className="px-2 py-0.5 bg-purple-500/10 text-purple-400 rounded-md text-[10px] font-semibold flex items-center gap-1">
+                                  <Layers className="h-3 w-3" /> {b.batchName}
+                                </span>
+                              )}
                               {b.hasAttachments && (
                                 <span className="px-2 py-0.5 bg-purple-500/10 text-purple-400 rounded-md text-[10px] font-semibold flex items-center gap-1">
                                   <Paperclip className="h-3 w-3" /> {b.attachmentCount} Attachment{b.attachmentCount === 1 ? '' : 's'}
@@ -1149,7 +1370,8 @@ export default function EmailManagementPage() {
                     ))}
                   </div>
                 </div>
-              )}
+                );
+              })()}
 
               {/* SECTION 2: TASK ASSIGNMENT DIGEST QUEUES */}
               {pendingQueues.length > 0 && (
@@ -1596,6 +1818,25 @@ export default function EmailManagementPage() {
         </div>
       )}
 
+      {/* TAB: THEMES DESIGNER */}
+      {activeTab === 'themes' && <ThemeDesigner />}
+
+      {/* TAB: IMAGE LIBRARY */}
+      {activeTab === 'images' && (
+        <div className="glass-panel p-6 rounded-3xl border border-theme-card-border space-y-4">
+          <div>
+            <h3 className="text-base font-bold text-theme-text-primary flex items-center gap-2">
+              <ImageIcon className="h-4 w-4 text-accent" />
+              Email Image Library
+            </h3>
+            <p className="text-xs text-theme-text-secondary mt-0.5">
+              Upload and manage reusable logos, banners, footer graphics, and inline images for emails and themes.
+            </p>
+          </div>
+          <EmailImageLibrary allowDelete />
+        </div>
+      )}
+
       {/* TAB 4: SMTP SERVER SETTINGS */}
       {activeTab === 'settings' && (
         <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
@@ -1844,6 +2085,53 @@ export default function EmailManagementPage() {
                     placeholder="leads@msruas.ac.in"
                     className="w-full px-4 py-2.5 bg-theme-background/40 border border-theme-card-border rounded-xl text-theme-text-primary focus:outline-none focus:border-accent"
                   />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="space-y-1.5">
+                  <label className="block font-medium text-theme-text-secondary">Reply-To Email</label>
+                  <input
+                    type="email"
+                    value={settings.replyTo || ''}
+                    onChange={e => setSettings(prev => ({ ...prev, replyTo: e.target.value }))}
+                    placeholder="leads@msruas.ac.in"
+                    className="w-full px-4 py-2.5 bg-theme-background/40 border border-theme-card-border rounded-xl text-theme-text-primary focus:outline-none focus:border-accent"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block font-medium text-theme-text-secondary">Send Delay (Quiet Buffer)</label>
+                  <select
+                    value={settings.sendDelayMinutes ?? 10}
+                    onChange={e => setSettings(prev => ({ ...prev, sendDelayMinutes: Number(e.target.value) }))}
+                    className="w-full px-4 py-2.5 bg-theme-background/40 border border-theme-card-border rounded-xl text-theme-text-primary focus:outline-none focus:border-accent"
+                  >
+                    <option value={0}>0 minutes (immediate)</option>
+                    <option value={1}>1 minute</option>
+                    <option value={2}>2 minutes</option>
+                    <option value={5}>5 minutes</option>
+                    <option value={10}>10 minutes (default)</option>
+                    <option value={15}>15 minutes</option>
+                    <option value={30}>30 minutes</option>
+                    <option value={60}>60 minutes</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block font-medium text-theme-text-secondary">Pacing Between Messages</label>
+                  <select
+                    value={settings.pacingMs ?? 0}
+                    onChange={e => setSettings(prev => ({ ...prev, pacingMs: Number(e.target.value) }))}
+                    className="w-full px-4 py-2.5 bg-theme-background/40 border border-theme-card-border rounded-xl text-theme-text-primary focus:outline-none focus:border-accent"
+                  >
+                    <option value={0}>No pause (0 ms)</option>
+                    <option value={500}>0.5 seconds (500 ms)</option>
+                    <option value={1000}>1 second (1000 ms)</option>
+                    <option value={2000}>2 seconds (2000 ms)</option>
+                    <option value={5000}>5 seconds (5000 ms)</option>
+                    <option value={10000}>10 seconds (10000 ms)</option>
+                  </select>
                 </div>
               </div>
 

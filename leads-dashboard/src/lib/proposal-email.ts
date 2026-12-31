@@ -1,5 +1,5 @@
 import { readCollection, mutateCollection } from './server-db';
-import { dispatchEmail, wrapInMasterEmailTemplate } from './email-service';
+import { dispatchEmail, wrapInMasterEmailTemplateForCategory } from './email-service';
 import { proposalRecipientIds, type ProposalItem } from './proposals';
 import type { Member } from './local-data';
 
@@ -23,7 +23,7 @@ export async function dispatchProposalEmails(proposal: ProposalItem): Promise<bo
     const link = `${getAppBaseUrl()}/dashboard/proposals?highlight=${encodeURIComponent(proposal.id)}`;
     const files = proposal.attachments?.length || 0;
 
-    await Promise.all(recipients.map(m => {
+    await Promise.all(recipients.map(async m => {
       const bodyHtml = `
         <p style="margin-top: 0; color: #0f172a; font-size: 14px;">Hello <strong>${esc(m.name)}</strong>,</p>
         <p style="color: #334155; font-size: 14px; line-height: 1.6;"><strong>${esc(proposal.authorName)}</strong> has shared a proposal with you:</p>
@@ -38,7 +38,8 @@ export async function dispatchProposalEmails(proposal: ProposalItem): Promise<bo
         to: m.email,
         subject: `New proposal: ${proposal.title}`,
         bodyText: `${proposal.authorName} has shared a proposal with you: "${proposal.title}". View it here: ${link}`,
-        bodyHtml: wrapInMasterEmailTemplate({
+        bodyHtml: await wrapInMasterEmailTemplateForCategory({
+          category: 'PROPOSAL',
           pageTitle: `New proposal: ${proposal.title}`,
           headerTitle: 'New Proposal',
           headerSubtitle: `From ${proposal.authorName}`,

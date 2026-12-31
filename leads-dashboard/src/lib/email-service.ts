@@ -1,5 +1,6 @@
 import nodemailer, { Transporter } from 'nodemailer';
 import path from 'path';
+import fs from 'fs/promises';
 import crypto from 'crypto';
 import { mutateCollection, readCollection } from './server-db';
 import { saveBase64File, readStoredFile, deleteStoredFilesForRecord } from './file-storage';
@@ -8,15 +9,245 @@ import { getAppBaseUrl } from './app-url';
 import { applyEmailBackground, resolveEmailBackgroundUrl, type EmailBackgroundChoice, type EmailBackgroundSetting } from './email-background';
 import { sanitizeEditorHtml } from './mail-merge';
 import { CAPABILITY_CATALOG, MODULE_CATALOG } from './permissions';
+import {
+  DEFAULT_EMAIL_THEME_CONFIG,
+  ORIGINAL_THEME_ID,
+  applyBuiltInThemes,
+  getBuiltInThemes,
+  mergeThemeWithOverrides,
+  resolveThemeForCategory,
+  type EmailTheme,
+  type EmailThemeConfig,
+} from './email-themes';
+import { isEmailImageKey, type EmailImage } from './email-images';
 
-// Referenced as cid:leads-logo in wrapInMasterEmailTemplate — attach this
-// to every sendMail() call so the header logo is embedded, not fetched
-// from a remote URL.
-const EMAIL_LOGO_ATTACHMENT = {
-  filename: 'leads-logo.png',
-  path: path.join(process.cwd(), 'src', 'assets', 'leads-email-logo.png'),
-  cid: 'leads-logo',
-};
+// Referenced as cid:leads-logo in wrapInMasterEmailTemplate when using the
+// branded header without a custom logo image.
+const EMAIL_LOGO_PATH = path.join(process.cwd(), 'src', 'assets', 'leads-email-logo.png');
+let cachedBuiltInLogoBuffer: Buffer | null = null;
+
+async function getBuiltInLogoBuffer(): Promise<Buffer | null> {
+  if (cachedBuiltInLogoBuffer) return cachedBuiltInLogoBuffer;
+  try {
+    cachedBuiltInLogoBuffer = await fs.readFile(EMAIL_LOGO_PATH);
+    return cachedBuiltInLogoBuffer;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadEmailThemeContext(): Promise<{ themes: EmailTheme[]; config: EmailThemeConfig }> {
+  try {
+    const [rawThemes, rawConfigs] = await Promise.all([
+      readCollection<EmailTheme>('emailThemes'),
+      readCollection<EmailThemeConfig>('emailThemeDefaults'),
+    ]);
+    const themes = applyBuiltInThemes(rawThemes || []);
+    const config: EmailThemeConfig =
+      rawConfigs && rawConfigs.length > 0 && rawConfigs[0]
+        ? { ...DEFAULT_EMAIL_THEME_CONFIG, ...rawConfigs[0] }
+        : DEFAULT_EMAIL_THEME_CONFIG;
+    return { themes, config };
+  } catch (err) {
+    console.error('[email-service] Failed to load email theme context:', err);
+    return { themes: getBuiltInThemes(), config: DEFAULT_EMAIL_THEME_CONFIG };
+  }
+}
+
+export interface EmailAttachment {
+  filename: string;
+  content: Buffer;
+  contentType?: string;
+  cid?: string;
+}
+
+const EMAIL_IMG_SRC_RE = /src=(["'])(?:https?:\/\/[^/"']+)?\/api\/email\/images\?([^"']+)\1/gi;
+
+async function resolveThemeAndAttachments(options: {
+  category: EmailCategory;
+  themeId?: string;
+  themeOverrides?: Partial<EmailTheme>;
+  extraAttachments?: EmailAttachment[];
+  bodyHtml?: string;
+  forPreview?: boolean;
+  isGreetingCard?: boolean;
+  hideHeader?: boolean;
+  hideFooter?: boolean;
+}): Promise<{
+  theme: EmailTheme;
+  attachments: EmailAttachment[];
+  bodyHtml?: string;
+  logoCid?: string;
+  bannerCid?: string;
+  footerImageCid?: string;
+  logoSrc?: string;
+  bannerSrc?: string;
+  footerImageSrc?: string;
+}> {
+  const { themes, config } = await loadEmailThemeContext();
+  const theme = resolveThemeForCategory(
+    config,
+    themes,
+    options.category,
+    options.themeOverrides,
+    options.themeId
+  );
+
+  const attachments: EmailAttachment[] = [...(options.extraAttachments || [])];
+  const existingCids = new Set(attachments.map((a) => a.cid).filter(Boolean) as string[]);
+
+  const bodyHtmlIn = options.bodyHtml;
+  const inlineImageIds = new Set<string>();
+  if (bodyHtmlIn) {
+    let m: RegExpExecArray | null;
+    EMAIL_IMG_SRC_RE.lastIndex = 0;
+    while ((m = EMAIL_IMG_SRC_RE.exec(bodyHtmlIn)) !== null) {
+      const params = new URLSearchParams(m[2].replace(/&amp;/g, '&'));
+      const id = params.get('id');
+      if (id) inlineImageIds.add(id);
+    }
+  }
+
+  const neededThemeIds = [
+    theme.headerLogoImageId,
+    theme.headerBannerImageId,
+    theme.footerImageId,
+  ].filter(Boolean) as string[];
+
+  const imageMap = new Map<string, EmailImage>();
+  if (neededThemeIds.length > 0 || inlineImageIds.size > 0) {
+    try {
+      const allImages = await readCollection<EmailImage>('emailImages');
+      for (const img of allImages || []) {
+        if (img?.id) imageMap.set(img.id, img);
+      }
+    } catch (err) {
+      console.error('[email-service] Failed to read emailImages collection:', err);
+    }
+  }
+
+  async function resolveImageRef(
+    imageId: string | undefined,
+    cidName: string
+  ): Promise<{ cid?: string; src?: string }> {
+    if (!imageId) return {};
+    const meta = imageMap.get(imageId);
+    if (!meta || !isEmailImageKey(meta.storageKey)) return {};
+    if (!options.forPreview && existingCids.has(cidName)) {
+      return { cid: cidName, src: `cid:${cidName}` };
+    }
+    try {
+      const content = await readStoredFile(meta.storageKey);
+      const mime = meta.contentType || 'image/png';
+      if (options.forPreview) {
+        return { src: `data:${mime};base64,${content.toString('base64')}` };
+      }
+      attachments.push({
+        filename: meta.filename || `${cidName}.png`,
+        content,
+        contentType: mime,
+        cid: cidName,
+      });
+      existingCids.add(cidName);
+      return { cid: cidName, src: `cid:${cidName}` };
+    } catch (err) {
+      console.error(`[email-service] Failed to read theme image ${meta.id}:`, err);
+      return {};
+    }
+  }
+
+  let logoRef: { cid?: string; src?: string } = {};
+  if (!options.hideHeader && (theme.headerStyle === 'branded' || theme.headerStyle === 'minimal')) {
+    if (theme.headerLogoImageId) {
+      logoRef = await resolveImageRef(theme.headerLogoImageId, 'leads-theme-logo');
+    } else if (theme.headerStyle === 'branded' && !options.isGreetingCard) {
+      const buf = await getBuiltInLogoBuffer();
+      if (buf) {
+        if (options.forPreview) {
+          logoRef = { src: `data:image/png;base64,${buf.toString('base64')}` };
+        } else {
+          if (!existingCids.has('leads-logo')) {
+            attachments.push({
+              filename: 'leads-logo.png',
+              content: buf,
+              contentType: 'image/png',
+              cid: 'leads-logo',
+            });
+            existingCids.add('leads-logo');
+          }
+          logoRef = { cid: 'leads-logo', src: 'cid:leads-logo' };
+        }
+      }
+    }
+  }
+
+  const bannerRef =
+    !options.hideHeader && theme.headerStyle === 'banner'
+      ? await resolveImageRef(theme.headerBannerImageId, 'leads-theme-banner')
+      : {};
+
+  const footerImageRef =
+    !options.hideFooter && theme.footerStyle !== 'hidden'
+      ? await resolveImageRef(theme.footerImageId, 'leads-theme-footer')
+      : {};
+
+  let bodyHtmlOut = bodyHtmlIn;
+  if (bodyHtmlIn && inlineImageIds.size > 0) {
+    const srcById = new Map<string, string>();
+    for (const id of inlineImageIds) {
+      const meta = imageMap.get(id);
+      if (!meta || !isEmailImageKey(meta.storageKey)) continue;
+      const mime = meta.contentType || 'image/png';
+      if (options.forPreview) {
+        try {
+          const content = await readStoredFile(meta.storageKey);
+          srcById.set(id, `data:${mime};base64,${content.toString('base64')}`);
+        } catch (err) {
+          console.error(`[email-service] Failed to read inline preview image ${id}:`, err);
+        }
+        continue;
+      }
+      const cidName = `email-img-${id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+      if (!existingCids.has(cidName)) {
+        try {
+          const content = await readStoredFile(meta.storageKey);
+          attachments.push({
+            filename: meta.filename || `${cidName}.png`,
+            content,
+            contentType: mime,
+            cid: cidName,
+          });
+          existingCids.add(cidName);
+        } catch (err) {
+          console.error(`[email-service] Failed to read inline image ${id}:`, err);
+          continue;
+        }
+      }
+      srcById.set(id, `cid:${cidName}`);
+    }
+
+    if (srcById.size > 0) {
+      bodyHtmlOut = bodyHtmlIn.replace(EMAIL_IMG_SRC_RE, (full, quote, query) => {
+        const params = new URLSearchParams(String(query).replace(/&amp;/g, '&'));
+        const id = params.get('id');
+        const resolvedSrc = id ? srcById.get(id) : undefined;
+        return resolvedSrc ? `src=${quote}${resolvedSrc}${quote}` : full;
+      });
+    }
+  }
+
+  return {
+    theme,
+    attachments,
+    bodyHtml: bodyHtmlOut,
+    logoCid: logoRef.cid,
+    bannerCid: bannerRef.cid,
+    footerImageCid: footerImageRef.cid,
+    logoSrc: logoRef.src,
+    bannerSrc: bannerRef.src,
+    footerImageSrc: footerImageRef.src,
+  };
+}
 
 export type EmailCategory =
   | 'AUTH_OTP'
@@ -48,7 +279,11 @@ export interface EmailLog {
   category: EmailCategory;
   status: 'SENT' | 'FAILED' | 'BUFFERED' | 'CANCELLED';
   sentAt: string;
-  bufferedUntil?: string; // ISO timestamp when the 10-minute quiet buffer elapses
+  bufferedUntil?: string; // ISO timestamp when the quiet buffer elapses
+  batchName?: string;
+  themeId?: string;
+  themeOverrides?: Partial<EmailTheme>;
+  isGreetingCard?: boolean;
   unsubscribeFooter?: boolean;
   attachmentsMeta?: Array<{ filename: string; contentType?: string; cid?: string }>;
   /** Storage keys of the attachment files held while the email waits in the buffer (deleted once it is sent or cancelled). */
@@ -86,6 +321,16 @@ export interface SendEmailPayload {
   sendAt?: string;
   /** When true, includes List-Unsubscribe header + clean unsubscribe footer regardless of category. */
   unsubscribeFooter?: boolean;
+  /** Optional batch grouping label for bulk sends / queue management. */
+  batchName?: string;
+  /** Optional explicit theme ID overriding category default. */
+  themeId?: string;
+  /** Optional per-send theme overrides. */
+  themeOverrides?: Partial<EmailTheme>;
+  /** Greeting card mode: suppresses automated/ownership notice lines. */
+  isGreetingCard?: boolean;
+  hideHeader?: boolean;
+  hideFooter?: boolean;
 }
 
 export interface EmailSettings {
@@ -119,6 +364,10 @@ export interface EmailSettings {
   dkimDomain?: string;
   dkimSelector?: string;
   dkimPrivateKey?: string;
+  /** Delay before sending buffered emails (minutes, 0..1440). Defaults to 10; 0 sends immediately. */
+  sendDelayMinutes?: number;
+  /** Pause between emails when flushing batches or retrying failures (ms, 0..30000). */
+  pacingMs?: number;
   updatedAt?: string;
   updatedBy?: string;
 }
@@ -134,6 +383,8 @@ export const DEFAULT_EMAIL_SETTINGS: EmailSettings = {
   fromName: process.env.ANNOUNCEMENT_FROM_NAME || 'LEADS Next Gen Centre',
   fromEmail: process.env.ANNOUNCEMENT_FROM_EMAIL || 'leads@msruas.ac.in',
   replyTo: process.env.ANNOUNCEMENT_FROM_EMAIL || 'leads@msruas.ac.in',
+  sendDelayMinutes: 10,
+  pacingMs: 0,
   updatedAt: new Date().toISOString(),
 };
 
@@ -276,31 +527,211 @@ function escapeHtmlForTitle(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function escapeAttr(text: string): string {
+  return (text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function buildSocialLinksHtml(theme: EmailTheme, textColor: string): string {
+  if (!theme.showSocialIcons || !theme.socialLinks) return '';
+  const entries: Array<{ key: keyof EmailTheme['socialLinks']; label: string }> = [
+    { key: 'website', label: 'Website' },
+    { key: 'linkedin', label: 'LinkedIn' },
+    { key: 'facebook', label: 'Facebook' },
+    { key: 'instagram', label: 'Instagram' },
+    { key: 'twitter', label: 'X / Twitter' },
+    { key: 'youtube', label: 'YouTube' },
+  ];
+  const pills = entries
+    .map(({ key, label }) => {
+      const url = theme.socialLinks?.[key]?.trim();
+      if (!url || !/^https?:\/\//i.test(url)) return '';
+      return `<a href="${escapeAttr(url)}" target="_blank" style="display: inline-block; margin: 0 4px 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid ${escapeAttr(textColor)}; color: ${escapeAttr(textColor)}; text-decoration: none; font-size: 11px; font-weight: 600;">${label}</a>`;
+    })
+    .filter(Boolean);
+  if (pills.length === 0) return '';
+  return `<div style="margin: 10px 0 8px; text-align: center;">${pills.join('')}</div>`;
+}
+
 /**
  * Master Institutional Email Wrapper Template
- * Clean, standard corporate email layout (inspired by PayPal/Stripe transactional notices) with:
- * 1. Minimalist Institution Header Banner & LEADS Logo
- * 2. Styled Content Area (plain white container, high contrast, clean typography)
- * 3. Optional Badge Header Tag (can be omitted completely for clean direct emails & invites)
- * 4. Standardized Institutional Footer with Copyright & IP Licensing Notice for Kayomarz Pavri
+ * Renders using the resolved EmailTheme (frame, header, title bar, badge, body,
+ * footer, social links, and removable automated/ownership notice lines).
+ * Backward compatible: if no `theme` is passed, uses the built-in Original theme.
  */
 export function wrapInMasterEmailTemplate(options: {
-  // The HTML <title> — spam filters (SpamAssassin's HTML_TITLE_SUBJ_DIFF rule)
-  // penalize a <title> that doesn't match the email's Subject header, since
-  // that mismatch is a common bulk-mail template fingerprint. Every caller
-  // should pass its actual subject line here.
   pageTitle: string;
   headerTitle?: string;
   headerSubtitle?: string;
   badgeText?: string;
   badgeColor?: string;
   bodyContentHtml: string;
+  theme?: EmailTheme;
+  themeOverrides?: Partial<EmailTheme>;
+  category?: EmailCategory;
+  logoCid?: string;
+  bannerCid?: string;
+  footerImageCid?: string;
+  logoSrc?: string;
+  bannerSrc?: string;
+  footerImageSrc?: string;
+  hideHeader?: boolean;
+  hideFooter?: boolean;
+  isGreetingCard?: boolean;
 }): string {
-  const isOmittedBadge = !options.badgeText || ['NONE', 'None', 'NO_BADGE', 'none'].includes(options.badgeText.trim());
+  const builtIns = getBuiltInThemes();
+  const baseTheme =
+    options.theme ||
+    builtIns.find((t) => t.id === ORIGINAL_THEME_ID) ||
+    builtIns[0];
+  const theme = options.themeOverrides
+    ? mergeThemeWithOverrides(baseTheme, options.themeOverrides)
+    : baseTheme;
 
-  const badgeHtml = isOmittedBadge
-    ? ''
-    : `<span style="font-size: 11px; font-weight: 700; color: ${options.badgeColor || '#0284c7'}; background: #f0f9ff; border: 1px solid #bae6fd; padding: 4px 10px; border-radius: 6px; display: inline-block; margin-bottom: 16px;">${options.badgeText}</span>`;
+  const isGreetingCard = options.isGreetingCard === true;
+  const pageBg = theme.pageBg || '#f8fafc';
+  const cardBg = theme.cardBg || '#ffffff';
+  const maxWidth = theme.maxWidth || 580;
+  const bodyPadding = typeof theme.bodyPadding === 'number' ? theme.bodyPadding : 28;
+  const fontFamily = theme.fontFamily || "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
+  const fontSize = theme.fontSize || 14;
+  const textColor = theme.textColor || '#334155';
+  const headingColor = theme.headingColor || '#0f172a';
+  const linkColor = theme.linkColor || '#0284c7';
+  const accentColor = theme.accentColor || '#38bdf8';
+
+  const logoSrc = options.logoSrc || (options.logoCid ? `cid:${options.logoCid}` : undefined);
+  const bannerSrc = options.bannerSrc || (options.bannerCid ? `cid:${options.bannerCid}` : undefined);
+  const footerImageSrc = options.footerImageSrc || (options.footerImageCid ? `cid:${options.footerImageCid}` : undefined);
+
+  const isOmittedBadge =
+    !options.badgeText ||
+    ['NONE', 'None', 'NO_BADGE', 'none'].includes(options.badgeText.trim());
+  const badgeHtml =
+    isOmittedBadge || theme.showBadge === false
+      ? ''
+      : `<span style="font-size: 11px; font-weight: 700; color: ${escapeAttr(options.badgeColor || linkColor)}; background: #f0f9ff; border: 1px solid #bae6fd; padding: 4px 10px; border-radius: 6px; display: inline-block; margin-bottom: 16px;">${options.badgeText}</span>`;
+
+  // Header
+  let headerHtml = '';
+  const headerHidden = options.hideHeader === true || theme.headerStyle === 'hidden';
+  if (!headerHidden) {
+    const hAlign = theme.headerAlignment || 'center';
+    const hBg = theme.headerBg || '#0f172a';
+    const logoSize = theme.headerLogoSize || 36;
+    const isLightHeader = /^#([fF]{3}|[fF]{6}|[eE][0-9a-fA-F]{5}|[dD][0-9a-fA-F]{5})/.test(hBg.trim());
+    const nameColor = isLightHeader ? headingColor : '#38bdf8';
+    const taglineColor = isLightHeader ? '#64748b' : '#94a3b8';
+
+    if (theme.headerStyle === 'banner' && bannerSrc) {
+      headerHtml = `
+        <div style="background-color: ${escapeAttr(hBg)}; line-height: 0; text-align: ${hAlign};">
+          <img src="${escapeAttr(bannerSrc)}" alt="${escapeAttr(theme.headerName || 'Header Banner')}" style="display: block; width: 100%; max-width: 100%; height: auto; border: 0;" />
+        </div>`;
+    } else if (theme.headerStyle === 'minimal') {
+      headerHtml = `
+        <div style="background-color: ${escapeAttr(hBg)}; padding: 14px 24px; text-align: ${hAlign}; border-bottom: 1px solid ${escapeAttr(theme.cardBorderColor || '#e2e8f0')};">
+          ${logoSrc ? `<img src="${escapeAttr(logoSrc)}" alt="${escapeAttr(theme.headerName || 'Logo')}" style="height: ${Math.min(logoSize, 36)}px; width: auto; vertical-align: middle; margin-right: 10px; border: 0;" />` : ''}
+          ${theme.showHeaderName !== false && theme.headerName ? `<span style="color: ${isLightHeader ? headingColor : '#ffffff'}; font-size: 13px; font-weight: 700; letter-spacing: 0.04em; vertical-align: middle;">${escapeHtmlForTitle(theme.headerName)}</span>` : ''}
+          ${theme.headerTagline ? `<p style="color: ${taglineColor}; font-size: 11px; margin: 4px 0 0 0;">${escapeHtmlForTitle(theme.headerTagline)}</p>` : ''}
+        </div>`;
+    } else {
+      // 'branded' (or 'banner' without an uploaded banner image)
+      const nameHtml =
+        theme.showHeaderName !== false && theme.headerName
+          ? `<div style="display: inline-block; padding: 5px 12px; background: ${isLightHeader ? 'rgba(15,23,42,0.06)' : 'rgba(56, 189, 248, 0.12)'}; border: 1px solid ${isLightHeader ? 'rgba(15,23,42,0.12)' : 'rgba(56, 189, 248, 0.25)'}; border-radius: 6px; margin-bottom: ${theme.headerTagline ? '8px' : '0'};">
+              <span style="color: ${escapeAttr(isLightHeader ? headingColor : accentColor)}; font-size: 11px; font-weight: 800; letter-spacing: 1.5px; text-transform: uppercase;">${escapeHtmlForTitle(theme.headerName)}</span>
+            </div>`
+          : '';
+      const logoHtml = logoSrc
+        ? `<div style="margin-bottom: ${nameHtml || theme.headerTagline ? '10px' : '0'};">
+            <img src="${escapeAttr(logoSrc)}" alt="${escapeAttr(theme.headerName || 'Logo')}" style="height: ${logoSize}px; width: auto; display: inline-block; border: 0;" />
+          </div>`
+        : '';
+      headerHtml = `
+        <div style="background-color: ${escapeAttr(hBg)}; padding: 24px 32px; text-align: ${hAlign};">
+          ${logoHtml}
+          ${nameHtml}
+          ${theme.headerTagline ? `<p style="color: ${taglineColor}; font-size: 12px; margin: 4px 0 0 0; font-weight: 500;">${escapeHtmlForTitle(theme.headerTagline)}</p>` : ''}
+        </div>`;
+    }
+  }
+
+  // Title bar
+  const titleBarText = options.headerTitle || options.pageTitle;
+  const titleBarHtml =
+    theme.showTitleBar && titleBarText
+      ? `<div style="background-color: ${escapeAttr(theme.titleBarBg || '#361C6A')}; color: ${escapeAttr(theme.titleBarTextColor || '#FFFFFF')}; padding: 14px 28px; border-bottom: ${theme.titleBarBorderBottomWidth || 0}px solid ${escapeAttr(theme.titleBarBorderBottomColor || '#E34A21')}; font-size: 16px; font-weight: 700; line-height: 1.35;">${escapeHtmlForTitle(titleBarText)}</div>`
+      : '';
+
+  // Heading inside body (when not already shown in title bar)
+  const showBodyTitle = Boolean(options.headerTitle) && !theme.showTitleBar;
+
+  // Footer
+  let footerHtml = '';
+  const footerHidden = options.hideFooter === true || theme.footerStyle === 'hidden';
+  if (!footerHidden) {
+    const fBg =
+      theme.footerStyle === 'match_header'
+        ? theme.headerBg || '#0f172a'
+        : theme.footerStyle === 'beige'
+        ? theme.footerBg || '#F3EFE9'
+        : theme.footerBg || '#f8fafc';
+    const fText = theme.footerTextColor || '#64748b';
+    const fBorder = theme.cardBorderColor || '#e2e8f0';
+
+    const footerImgHtml = footerImageSrc
+      ? `<div style="margin-bottom: 12px; text-align: center;"><img src="${escapeAttr(footerImageSrc)}" alt="Footer graphic" style="max-width: 100%; height: auto; border: 0; display: inline-block;" /></div>`
+      : '';
+    const footerTextHtml = theme.footerText
+      ? `<p style="margin: 0 0 8px 0; color: ${escapeAttr(fText)}; font-size: 12px;">${escapeHtmlForTitle(theme.footerText)}</p>`
+      : '';
+    const socialHtml = buildSocialLinksHtml(theme, fText);
+    const copyrightHtml = theme.copyrightLine
+      ? `<p style="margin: 0 0 6px 0; color: ${escapeAttr(fText)}; font-weight: 600;">${escapeHtmlForTitle(theme.copyrightLine)}</p>`
+      : '';
+    const addressHtml = theme.postalAddress
+      ? theme.mapUrl && /^https?:\/\//i.test(theme.mapUrl)
+        ? `<p style="margin: 0 0 6px 0; font-size: 11px;"><a href="${escapeAttr(theme.mapUrl)}" target="_blank" style="color: ${escapeAttr(linkColor)}; text-decoration: none;">${escapeHtmlForTitle(theme.postalAddress)}</a></p>`
+        : `<p style="margin: 0 0 6px 0; color: ${escapeAttr(fText)}; font-size: 11px;">${escapeHtmlForTitle(theme.postalAddress)}</p>`
+      : theme.mapUrl && /^https?:\/\//i.test(theme.mapUrl)
+      ? `<p style="margin: 0 0 6px 0; font-size: 11px;"><a href="${escapeAttr(theme.mapUrl)}" target="_blank" style="color: ${escapeAttr(linkColor)}; text-decoration: none;">View Map</a></p>`
+      : '';
+
+    const showAutoNotice = !isGreetingCard && theme.showAutomatedNotice !== false;
+    const autoNoticeHtml = showAutoNotice
+      ? `<p style="margin: 0 0 6px 0; color: #94a3b8;">${escapeHtmlForTitle(theme.automatedNoticeText || 'This is an automated operational notice. Authorised recipient access only.')}</p>`
+      : '';
+
+    const showOwnerLine = !isGreetingCard && theme.showOwnershipLine !== false;
+    const ownerLineText = theme.ownershipLineText || 'All Intellectual Property, Copyrights & Licensing belong exclusively to Kayomarz Pavri.';
+    const ownerLineHtml = showOwnerLine
+      ? `<div style="border-top: 1px solid ${escapeAttr(fBorder)}; padding-top: 8px; margin-top: 8px; color: ${escapeAttr(fText)}; font-size: 10px;">${escapeHtmlForTitle(ownerLineText)}</div>`
+      : '';
+
+    const hasFooterContent = Boolean(
+      footerImgHtml || footerTextHtml || socialHtml || copyrightHtml || addressHtml || autoNoticeHtml || ownerLineHtml
+    );
+    if (hasFooterContent) {
+      footerHtml = `
+        <div style="background-color: ${escapeAttr(fBg)}; border-top: 1px solid ${escapeAttr(fBorder)}; padding: 20px 28px; text-align: center; font-size: 11px; color: ${escapeAttr(fText)}; line-height: 1.6;">
+          ${footerImgHtml}
+          ${footerTextHtml}
+          ${socialHtml}
+          ${copyrightHtml}
+          ${addressHtml}
+          ${autoNoticeHtml}
+          ${ownerLineHtml}
+        </div>`;
+    }
+  }
+
+  const cardStyle = theme.plainMessageStyle
+    ? `max-width: ${maxWidth}px; margin: 0 auto; background-color: ${escapeAttr(cardBg)};`
+    : `max-width: ${maxWidth}px; margin: 0 auto; background-color: ${escapeAttr(cardBg)}; border: ${typeof theme.cardBorderWidth === 'number' ? theme.cardBorderWidth : 1}px solid ${escapeAttr(theme.cardBorderColor || '#e2e8f0')}; border-radius: ${typeof theme.cardRadius === 'number' ? theme.cardRadius : 12}px; overflow: hidden; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);`;
 
   return `
     <!DOCTYPE html>
@@ -310,41 +741,73 @@ export function wrapInMasterEmailTemplate(options: {
       <meta name="viewport" content="width=device-width, initial-scale=1.0">
       <title>${escapeHtmlForTitle(options.pageTitle)}</title>
     </head>
-    <body style="background-color: #f8fafc; margin: 0; padding: 24px 12px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #1e293b; width: 100%; box-sizing: border-box;">
-      <div style="max-width: 580px; margin: 0 auto; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);">
-        
-        <!-- Header Banner with Clean Typography Branding -->
-        <div style="background-color: #0f172a; padding: 24px 32px; text-align: center;">
-          <div style="display: inline-block; padding: 5px 12px; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 6px; margin-bottom: 8px;">
-            <span style="color: #38bdf8; font-size: 11px; font-weight: 800; letter-spacing: 1.5px; text-transform: uppercase;">LEADS NEXT GEN CENTRE</span>
-          </div>
-          <p style="color: #94a3b8; font-size: 12px; margin: 4px 0 0 0; font-weight: 500;">Ramaiah University of Applied Sciences &middot; Operations Portal</p>
-        </div>
-
-        <!-- Main Content Area -->
-        <div style="padding: 28px 32px;">
+    <body style="background-color: ${escapeAttr(pageBg)}; margin: 0; padding: 24px 12px; font-family: ${escapeAttr(fontFamily)}; color: ${escapeAttr(textColor)}; width: 100%; box-sizing: border-box;">
+      <div style="${cardStyle}">
+        ${headerHtml}
+        ${titleBarHtml}
+        <div style="padding: ${bodyPadding}px;">
           ${badgeHtml}
-          ${options.headerTitle ? `<h3 style="margin-top: 0; color: #0f172a; font-size: 18px; font-weight: 700; margin-bottom: ${options.headerSubtitle ? '4px' : '18px'};">${options.headerTitle}</h3>` : ''}
+          ${showBodyTitle ? `<h3 style="margin-top: 0; color: ${escapeAttr(headingColor)}; font-size: 18px; font-weight: 700; margin-bottom: ${options.headerSubtitle ? '4px' : '18px'};">${options.headerTitle}</h3>` : ''}
           ${options.headerSubtitle ? `<p style="color: #64748b; font-size: 13px; margin-top: 0; margin-bottom: 18px; font-weight: 400;">${options.headerSubtitle}</p>` : ''}
-
-          <div style="color: #334155; font-size: 14px; line-height: 1.65;">
+          <div style="color: ${escapeAttr(textColor)}; font-size: ${fontSize}px; line-height: 1.65;">
             ${options.bodyContentHtml}
           </div>
         </div>
-
-        <!-- Standardized Institutional Footer -->
-        <div style="background-color: #f8fafc; border-top: 1px solid #e2e8f0; padding: 20px 28px; text-align: center; font-size: 11px; color: #64748b; line-height: 1.6;">
-          <p style="margin: 0 0 6px 0; color: #475569; font-weight: 600;">© 2026 LEADS Next Gen Centre &middot; MSRUAS Internal Operations Portal</p>
-          <p style="margin: 0 0 6px 0; color: #94a3b8;">This is an automated operational notice. Authorised recipient access only.</p>
-          <div style="border-top: 1px solid #e2e8f0; padding-top: 8px; margin-top: 8px; color: #64748b; font-size: 10px;">
-            All Intellectual Property, Copyrights & Licensing belong exclusively to <strong style="color: #0284c7;">Kayomarz Pavri</strong>.
-          </div>
-        </div>
-
+        ${footerHtml}
       </div>
     </body>
     </html>
   `;
+}
+
+/**
+ * Async wrapper that loads the category's assigned theme and resolves any theme
+ * images (using browser preview URLs when `forPreview` is true, or CID refs for SMTP).
+ */
+export async function wrapInMasterEmailTemplateForCategory(options: {
+  category: EmailCategory;
+  pageTitle: string;
+  headerTitle?: string;
+  headerSubtitle?: string;
+  badgeText?: string;
+  badgeColor?: string;
+  bodyContentHtml: string;
+  themeId?: string;
+  themeOverrides?: Partial<EmailTheme>;
+  hideHeader?: boolean;
+  hideFooter?: boolean;
+  isGreetingCard?: boolean;
+  forPreview?: boolean;
+}): Promise<string> {
+  const resolved = await resolveThemeAndAttachments({
+    category: options.category,
+    themeId: options.themeId,
+    themeOverrides: options.themeOverrides,
+    bodyHtml: options.bodyContentHtml,
+    forPreview: options.forPreview,
+    isGreetingCard: options.isGreetingCard,
+    hideHeader: options.hideHeader,
+    hideFooter: options.hideFooter,
+  });
+
+  return wrapInMasterEmailTemplate({
+    pageTitle: options.pageTitle,
+    headerTitle: options.headerTitle,
+    headerSubtitle: options.headerSubtitle,
+    badgeText: options.badgeText,
+    badgeColor: options.badgeColor,
+    bodyContentHtml: resolved.bodyHtml || options.bodyContentHtml,
+    theme: resolved.theme,
+    logoCid: resolved.logoCid,
+    bannerCid: resolved.bannerCid,
+    footerImageCid: resolved.footerImageCid,
+    logoSrc: resolved.logoSrc,
+    bannerSrc: resolved.bannerSrc,
+    footerImageSrc: resolved.footerImageSrc,
+    hideHeader: options.hideHeader,
+    hideFooter: options.hideFooter,
+    isGreetingCard: options.isGreetingCard,
+  });
 }
 
 /**
@@ -537,6 +1000,10 @@ export async function sweepExpiredBufferedEmails(): Promise<number> {
             bodyText: item.bodyText,
             bodyHtml: item.bodyHtml,
             category: item.category,
+            batchName: item.batchName,
+            themeId: item.themeId,
+            themeOverrides: item.themeOverrides,
+            isGreetingCard: item.isGreetingCard,
             unsubscribeFooter: item.unsubscribeFooter,
           },
           queuedAt: item.sentAt || new Date().toISOString(),
@@ -653,10 +1120,14 @@ async function withBackground(html: string, payload: SendEmailPayload): Promise<
 }
 
 /**
- * The finished HTML of an e-mail exactly as it will be sent: the caller's own HTML, or the standard LEADS template around the
- * text, with the blurred background (this send's choice, else the Email Settings default). Also used for the send-dialog preview.
+ * Builds the finished HTML of an e-mail AND collects any inline CID attachments
+ * required by the resolved theme (logo, banner, footer image) or inline body images.
  */
-export async function buildEmailHtml(payload: SendEmailPayload): Promise<string> {
+async function buildEmailHtmlWithAttachments(
+  payload: SendEmailPayload,
+  options?: { forPreview?: boolean }
+): Promise<{ html: string; attachments: EmailAttachment[] }> {
+  const forPreview = options?.forPreview === true;
   let badgeTextToUse: string | undefined = payload.badgeText;
   if (!badgeTextToUse) {
     if (payload.category === 'ANNOUNCEMENT') badgeTextToUse = 'Official Announcement';
@@ -671,37 +1142,76 @@ export async function buildEmailHtml(payload: SendEmailPayload): Promise<string>
     else badgeTextToUse = undefined;
   }
 
-  if (payload.bodyIsHtml) {
-    const rawHtml = payload.bodyHtml ?? payload.bodyText ?? '';
-    if (/^\s*(?:<!doctype\s+html|<html\b)/i.test(rawHtml)) {
-      return withBackground(rawHtml, payload);
-    }
-    const wrappedHtml = wrapInMasterEmailTemplate({
-      pageTitle: payload.subject,
-      headerTitle: payload.subject,
-      badgeText: badgeTextToUse,
-      badgeColor: payload.badgeColor,
-      bodyContentHtml: `<div style="font-size: 14px; line-height: 1.65; color: #1e293b;">${sanitizeEditorHtml(rawHtml)}</div>`,
-    });
-    return withBackground(wrappedHtml, payload);
+  const rawBodyInput = payload.bodyIsHtml
+    ? (payload.bodyHtml ?? payload.bodyText ?? '')
+    : (payload.bodyHtml || `<div style="white-space: pre-wrap;">${payload.bodyText}</div>`);
+
+  const resolved = await resolveThemeAndAttachments({
+    category: payload.category,
+    themeId: payload.themeId,
+    themeOverrides: payload.themeOverrides,
+    extraAttachments: payload.attachments,
+    bodyHtml: rawBodyInput,
+    forPreview,
+    isGreetingCard: payload.isGreetingCard,
+    hideHeader: payload.hideHeader,
+    hideFooter: payload.hideFooter,
+  });
+
+  if (payload.bodyIsHtml && /^\s*(?:<!doctype\s+html|<html\b)/i.test(rawBodyInput)) {
+    const html = await withBackground(resolved.bodyHtml || rawBodyInput, payload);
+    return { html, attachments: resolved.attachments };
   }
 
-  const defaultFormattedHtml = wrapInMasterEmailTemplate({
+  if (!payload.bodyIsHtml && payload.bodyHtml && /^\s*(?:<!doctype\s+html|<html\b)/i.test(payload.bodyHtml)) {
+    const html = await withBackground(resolved.bodyHtml || payload.bodyHtml, payload);
+    return { html, attachments: resolved.attachments };
+  }
+
+  const bodyContentHtml = payload.bodyIsHtml
+    ? sanitizeEditorHtml(resolved.bodyHtml || rawBodyInput)
+    : `<div style="white-space: pre-wrap;">${payload.bodyText}</div>`;
+
+  const wrappedHtml = wrapInMasterEmailTemplate({
     pageTitle: payload.subject,
     headerTitle: payload.subject,
     badgeText: badgeTextToUse,
     badgeColor: payload.badgeColor,
-    bodyContentHtml: `<div style="white-space: pre-wrap; font-size: 14px; line-height: 1.7; color: #1e293b;">${payload.bodyText}</div>`
+    bodyContentHtml,
+    theme: resolved.theme,
+    logoCid: resolved.logoCid,
+    bannerCid: resolved.bannerCid,
+    footerImageCid: resolved.footerImageCid,
+    logoSrc: resolved.logoSrc,
+    bannerSrc: resolved.bannerSrc,
+    footerImageSrc: resolved.footerImageSrc,
+    hideHeader: payload.hideHeader,
+    hideFooter: payload.hideFooter,
+    isGreetingCard: payload.isGreetingCard,
   });
 
-  return withBackground(payload.bodyHtml || defaultFormattedHtml, payload);
+  const html = await withBackground(wrappedHtml, payload);
+  return { html, attachments: resolved.attachments };
+}
+
+/**
+ * The finished HTML of an e-mail exactly as it will be sent: the caller's own HTML, or the themed LEADS template around the
+ * text, with the blurred background (this send's choice, else the Email Settings default). Also used for the send-dialog preview.
+ */
+export async function buildEmailHtml(
+  payload: SendEmailPayload,
+  options?: { forPreview?: boolean }
+): Promise<string> {
+  const { html } = await buildEmailHtmlWithAttachments(payload, options);
+  return html;
 }
 
 async function sendImmediateEmail(payload: SendEmailPayload): Promise<EmailLog> {
-  const bodyHtml = await buildEmailHtml(payload);
+  const { html: bodyHtml, attachments } = await buildEmailHtmlWithAttachments(payload);
   const result = await executeSmtpSend({
     ...payload,
     bodyHtml,
+    attachments: attachments.length > 0 ? attachments : undefined,
   });
 
   const newEmail: EmailLog = {
@@ -713,10 +1223,14 @@ async function sendImmediateEmail(payload: SendEmailPayload): Promise<EmailLog> 
     category: payload.category,
     status: result.status,
     sentAt: new Date().toISOString(),
+    ...(payload.batchName ? { batchName: payload.batchName } : {}),
+    ...(payload.themeId ? { themeId: payload.themeId } : {}),
+    ...(payload.themeOverrides ? { themeOverrides: payload.themeOverrides } : {}),
+    ...(payload.isGreetingCard !== undefined ? { isGreetingCard: payload.isGreetingCard } : {}),
     errorMessage: result.errorMessage,
     smtpResponse: result.smtpResponse,
     rejectedRecipients: result.rejectedRecipients,
-    attachmentsMeta: payload.attachments?.map(a => ({ filename: a.filename, contentType: a.contentType, ...(a.cid ? { cid: a.cid } : {}) })),
+    attachmentsMeta: attachments.map(a => ({ filename: a.filename, contentType: a.contentType, ...(a.cid ? { cid: a.cid } : {}) })),
   };
 
   try {
@@ -800,6 +1314,10 @@ export async function sendBufferedEmailNow(id: string): Promise<EmailLog | null>
       bodyText: target.bodyText,
       bodyHtml: target.bodyHtml,
       category: target.category,
+      batchName: target.batchName,
+      themeId: target.themeId,
+      themeOverrides: target.themeOverrides,
+      isGreetingCard: target.isGreetingCard,
       unsubscribeFooter: target.unsubscribeFooter,
     };
     // This process may not be the one that queued the email (or may have restarted): restore its files from disk.
@@ -874,9 +1392,30 @@ function scopedBufferedIds(scope?: BufferedScope): string[] {
     .map(([id]) => id);
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function getPacingMs(): Promise<number> {
+  const settings = await getEmailSettings();
+  const raw = Number(settings.pacingMs ?? 0);
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  return Math.min(30000, Math.round(raw));
+}
+
 export async function flushAllBufferedEmails(scope?: BufferedScope): Promise<number> {
   await restoreBufferedQueue();
   const ids = scopedBufferedIds(scope);
+  const pacingMs = await getPacingMs();
+  if (pacingMs > 0) {
+    for (let i = 0; i < ids.length; i++) {
+      await sendBufferedEmailNow(ids[i]).catch((err) => {
+        console.error(`[email-service] Flush failed for buffered email ${ids[i]}:`, err);
+      });
+      if (i < ids.length - 1) await sleep(pacingMs);
+    }
+    return ids.length;
+  }
   // Send in small parallel batches so a large queue doesn't outlast the HTTP
   // request, and one failing email can't abort the rest of the flush.
   const BATCH = 5;
@@ -887,6 +1426,130 @@ export async function flushAllBufferedEmails(scope?: BufferedScope): Promise<num
     });
   }
   return ids.length;
+}
+
+export async function flushBatchBufferedEmails(batchName: string): Promise<{ count: number; sent: number; failed: number }> {
+  await restoreBufferedQueue();
+  const ids = Array.from(bufferedEmails.entries())
+    .filter(([, e]) => e.payload.batchName === batchName)
+    .map(([id]) => id);
+  const pacingMs = await getPacingMs();
+  let sent = 0;
+  let failed = 0;
+  for (let i = 0; i < ids.length; i++) {
+    const res = await sendBufferedEmailNow(ids[i]).catch(() => null);
+    if (res?.status === 'SENT') sent++;
+    else failed++;
+    if (pacingMs > 0 && i < ids.length - 1) await sleep(pacingMs);
+  }
+  return { count: ids.length, sent, failed };
+}
+
+export async function cancelBatchBufferedEmails(batchName: string): Promise<number> {
+  await restoreBufferedQueue();
+  const ids = Array.from(bufferedEmails.entries())
+    .filter(([, e]) => e.payload.batchName === batchName)
+    .map(([id]) => id);
+  for (const id of ids) {
+    await cancelBufferedEmail(id);
+  }
+  return ids.length;
+}
+
+export async function retryFailedEmail(id: string): Promise<EmailLog | null> {
+  const logs = await readCollection<EmailLog>('emails');
+  const target = (logs || []).find((l) => l.id === id);
+  if (!target || target.status !== 'FAILED') return null;
+
+  const attachments = target.attachmentKeys?.length ? await loadPersistedAttachments(target) : undefined;
+  const result = await executeSmtpSend({
+    to: target.to,
+    subject: target.subject,
+    bodyText: target.bodyText,
+    bodyHtml: target.bodyHtml,
+    category: target.category,
+    batchName: target.batchName,
+    themeId: target.themeId,
+    themeOverrides: target.themeOverrides,
+    isGreetingCard: target.isGreetingCard,
+    unsubscribeFooter: target.unsubscribeFooter,
+    attachments,
+  });
+
+  const updated: EmailLog = {
+    ...target,
+    status: result.status,
+    sentAt: new Date().toISOString(),
+    smtpResponse: result.smtpResponse,
+    errorMessage: result.errorMessage,
+    rejectedRecipients: result.rejectedRecipients,
+  };
+
+  await mutateCollection<EmailLog>('emails', (current) =>
+    (current || []).map((item) => (item.id === id ? updated : item))
+  );
+  if (result.status === 'SENT') await discardPersistedAttachments(target);
+  return updated;
+}
+
+export async function retryAllFailedEmails(): Promise<{ attempted: number; sent: number; failed: number }> {
+  const logs = await readCollection<EmailLog>('emails');
+  const failedIds = (logs || []).filter((l) => l.status === 'FAILED').map((l) => l.id);
+  const pacingMs = await getPacingMs();
+  let sent = 0;
+  let failed = 0;
+  for (let i = 0; i < failedIds.length; i++) {
+    const res = await retryFailedEmail(failedIds[i]).catch(() => null);
+    if (res?.status === 'SENT') sent++;
+    else failed++;
+    if (pacingMs > 0 && i < failedIds.length - 1) await sleep(pacingMs);
+  }
+  return { attempted: failedIds.length, sent, failed };
+}
+
+export async function deleteEmailLog(id: string): Promise<boolean> {
+  let removed: EmailLog | undefined;
+  await mutateCollection<EmailLog>('emails', (current) => {
+    const list = current || [];
+    removed = list.find((item) => item.id === id);
+    if (!removed) return list;
+    return list.filter((item) => item.id !== id);
+  });
+  if (!removed) return false;
+  if (removed.status === 'BUFFERED') {
+    const entry = bufferedEmails.get(id);
+    if (entry?.timer) clearTimeout(entry.timer);
+    bufferedEmails.delete(id);
+  }
+  await discardPersistedAttachments(removed);
+  return true;
+}
+
+export async function clearEmailLogs(includeBuffered = false): Promise<number> {
+  const toDiscard: EmailLog[] = [];
+  let removedCount = 0;
+  await mutateCollection<EmailLog>('emails', (current) => {
+    const list = current || [];
+    const kept: EmailLog[] = [];
+    for (const item of list) {
+      if (includeBuffered || item.status !== 'BUFFERED') {
+        removedCount++;
+        toDiscard.push(item);
+      } else {
+        kept.push(item);
+      }
+    }
+    return kept;
+  });
+  for (const item of toDiscard) {
+    if (item.status === 'BUFFERED') {
+      const entry = bufferedEmails.get(item.id);
+      if (entry?.timer) clearTimeout(entry.timer);
+      bufferedEmails.delete(item.id);
+    }
+    await discardPersistedAttachments(item);
+  }
+  return removedCount;
 }
 
 export async function cancelAllBufferedEmails(scope?: BufferedScope): Promise<number> {
@@ -903,6 +1566,7 @@ export async function getBufferedEmails(): Promise<Array<{
   to: string;
   subject: string;
   category: EmailCategory;
+  batchName?: string;
   queuedAt: string;
   bufferedUntil: string;
   remainingMs: number;
@@ -920,6 +1584,7 @@ export async function getBufferedEmails(): Promise<Array<{
       to: entry.payload.to,
       subject: entry.payload.subject,
       category: entry.payload.category,
+      ...(entry.payload.batchName ? { batchName: entry.payload.batchName } : {}),
       queuedAt: entry.queuedAt,
       bufferedUntil: entry.bufferedUntil,
       remainingMs,
@@ -933,11 +1598,10 @@ export async function getBufferedEmails(): Promise<Array<{
 /**
  * Universal Outgoing Email Dispatcher
  *
- * ALL outgoing emails across the LEADS ERP (announcements, passes, invitations,
- * group policy grants, approvals, direct broadcasts, reports, etc.) enter the
- * 10-minute quiet buffer before being dispatched to recipients.
+ * ALL outgoing emails across the LEADS ERP enter the quiet buffer (configured
+ * via EmailSettings.sendDelayMinutes, defaulting to 10 minutes; 0 sends immediately).
  *
- * Only explicit urgent bypasses (payload.immediate = true or 5-min AUTH_OTP security codes)
+ * Explicit urgent bypasses (payload.immediate = true or 5-min AUTH_OTP security codes)
  * bypass the quiet buffer.
  */
 export async function dispatchEmail(payload: SendEmailPayload): Promise<EmailLog> {
@@ -945,20 +1609,34 @@ export async function dispatchEmail(payload: SendEmailPayload): Promise<EmailLog
 
   const parsedSendAt = payload.sendAt ? Date.parse(payload.sendAt) : NaN;
   const hasValidSendAt = Number.isFinite(parsedSendAt);
+  const settings = await getEmailSettings();
+  const rawDelayMin = Number(settings.sendDelayMinutes ?? 10);
+  const delayMinutes = Number.isFinite(rawDelayMin) ? Math.min(1440, Math.max(0, Math.round(rawDelayMin))) : 10;
 
-  // If immediate flag is true, it's a 5-min security OTP, or a scheduled sendAt is already due, send immediately via SMTP
-  if (payload.immediate || payload.category === 'AUTH_OTP' || (hasValidSendAt && parsedSendAt <= Date.now())) {
+  // Send immediately if explicit immediate flag, AUTH_OTP, sendAt is due, or sendDelayMinutes === 0 (without future sendAt)
+  if (
+    payload.immediate ||
+    payload.category === 'AUTH_OTP' ||
+    (hasValidSendAt && parsedSendAt <= Date.now()) ||
+    (!hasValidSendAt && delayMinutes === 0)
+  ) {
     return sendImmediateEmail(payload);
   }
 
-  // Otherwise, route through the quiet buffer (10 minutes by default, or until scheduled sendAt)
+  // Otherwise, route through the quiet buffer (sendDelayMinutes, or until scheduled sendAt)
   const id = `email-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   const queuedAt = new Date().toISOString();
-  const delayMs = hasValidSendAt ? parsedSendAt - Date.now() : BUFFER_DELAY_MS;
+  const delayMs = hasValidSendAt ? parsedSendAt - Date.now() : delayMinutes * 60 * 1000;
   const bufferedUntil = new Date(Date.now() + delayMs).toISOString();
 
-  const finalBodyHtml = await buildEmailHtml(payload);
+  const { html: finalBodyHtml, attachments: resolvedAttachments } = await buildEmailHtmlWithAttachments(payload);
   const finalBodyText = payload.bodyText;
+  const payloadWithAttachments: SendEmailPayload = {
+    ...payload,
+    bodyHtml: finalBodyHtml,
+    bodyText: finalBodyText,
+    attachments: resolvedAttachments.length > 0 ? resolvedAttachments : undefined,
+  };
 
   const newEmail: EmailLog = {
     id,
@@ -970,10 +1648,14 @@ export async function dispatchEmail(payload: SendEmailPayload): Promise<EmailLog
     status: 'BUFFERED',
     sentAt: queuedAt,
     bufferedUntil,
+    ...(payload.batchName ? { batchName: payload.batchName } : {}),
+    ...(payload.themeId ? { themeId: payload.themeId } : {}),
+    ...(payload.themeOverrides ? { themeOverrides: payload.themeOverrides } : {}),
+    ...(payload.isGreetingCard !== undefined ? { isGreetingCard: payload.isGreetingCard } : {}),
     ...(payload.unsubscribeFooter !== undefined ? { unsubscribeFooter: payload.unsubscribeFooter } : {}),
-    attachmentsMeta: payload.attachments?.map(a => ({ filename: a.filename, contentType: a.contentType, ...(a.cid ? { cid: a.cid } : {}) })),
+    attachmentsMeta: resolvedAttachments.map(a => ({ filename: a.filename, contentType: a.contentType, ...(a.cid ? { cid: a.cid } : {}) })),
   };
-  const persisted = await persistAttachments(payload);
+  const persisted = await persistAttachments(payloadWithAttachments);
   if (persisted) {
     newEmail.attachmentKeys = persisted.keys;
     newEmail.attachmentFolder = persisted.folder;
@@ -995,11 +1677,7 @@ export async function dispatchEmail(payload: SendEmailPayload): Promise<EmailLog
 
   bufferedEmails.set(id, {
     id,
-    payload: {
-      ...payload,
-      bodyHtml: finalBodyHtml,
-      bodyText: finalBodyText,
-    },
+    payload: payloadWithAttachments,
     queuedAt,
     bufferedUntil,
     timer,

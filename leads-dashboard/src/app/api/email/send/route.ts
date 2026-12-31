@@ -16,17 +16,29 @@ import { htmlToPlainText } from '@/lib/mail-merge';
  * decode here into the Buffer shape dispatchEmail/nodemailer expect. Used
  * e.g. to attach a generated .pkpass wallet file to an event pass email.
  */
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_TOTAL_ATTACHMENTS_BYTES = 20 * 1024 * 1024;
+
 function decodeAttachments(
   raw: unknown
 ): SendEmailPayload['attachments'] {
   if (!Array.isArray(raw)) return undefined;
-  const decoded = raw
-    .filter((a) => a && typeof a === 'object' && typeof a.filename === 'string' && typeof a.contentBase64 === 'string')
-    .map((a) => ({
-      filename: a.filename,
-      content: Buffer.from(a.contentBase64, 'base64'),
-      contentType: typeof a.contentType === 'string' ? a.contentType : undefined,
-    }));
+  let totalBytes = 0;
+  const decoded: NonNullable<SendEmailPayload['attachments']> = [];
+  for (const a of raw) {
+    if (!a || typeof a !== 'object' || typeof a.filename !== 'string' || typeof a.contentBase64 !== 'string') continue;
+    const content = Buffer.from(a.contentBase64, 'base64');
+    if (content.length > MAX_ATTACHMENT_BYTES) continue;
+    totalBytes += content.length;
+    if (totalBytes > MAX_TOTAL_ATTACHMENTS_BYTES) break;
+    const cid = typeof a.cid === 'string' && /^[a-zA-Z0-9._-]{1,120}$/.test(a.cid.trim()) ? a.cid.trim() : undefined;
+    decoded.push({
+      filename: a.filename.slice(0, 180),
+      content,
+      contentType: typeof a.contentType === 'string' ? a.contentType.slice(0, 120) : undefined,
+      ...(cid ? { cid } : {}),
+    });
+  }
   return decoded.length > 0 ? decoded : undefined;
 }
 
@@ -59,6 +71,12 @@ export async function POST(request: Request) {
       bodyIsHtml,
       sendAt,
       unsubscribeFooter,
+      themeId,
+      themeOverrides,
+      batchName,
+      isGreetingCard,
+      hideHeader,
+      hideFooter,
     } = body;
     let bodyHtml = bodyHtmlIn;
     const background = cleanBackgroundChoice(rawBackground);
@@ -68,6 +86,12 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Invalid sendAt ISO timestamp' }, { status: 400 });
     }
     const unsubscribeFooterFlag = typeof unsubscribeFooter === 'boolean' ? unsubscribeFooter : undefined;
+    const themeIdClean = typeof themeId === 'string' && themeId.trim() ? themeId.trim().slice(0, 120) : undefined;
+    const themeOverridesClean = themeOverrides && typeof themeOverrides === 'object' ? themeOverrides : undefined;
+    const batchNameClean = typeof batchName === 'string' && batchName.trim() ? batchName.trim().slice(0, 120) : undefined;
+    const isGreetingCardFlag = isGreetingCard === true ? true : undefined;
+    const hideHeaderFlag = hideHeader === true ? true : undefined;
+    const hideFooterFlag = hideFooter === true ? true : undefined;
 
     const attachments = decodeAttachments(rawAttachments) || [];
 
@@ -132,6 +156,12 @@ export async function POST(request: Request) {
         ...(bodyIsHtmlFlag ? { bodyIsHtml: true } : {}),
         ...(sendAtIso ? { sendAt: sendAtIso } : {}),
         ...(unsubscribeFooterFlag !== undefined ? { unsubscribeFooter: unsubscribeFooterFlag } : {}),
+        ...(themeIdClean ? { themeId: themeIdClean } : {}),
+        ...(themeOverridesClean ? { themeOverrides: themeOverridesClean } : {}),
+        ...(batchNameClean ? { batchName: batchNameClean } : {}),
+        ...(isGreetingCardFlag ? { isGreetingCard: true } : {}),
+        ...(hideHeaderFlag ? { hideHeader: true } : {}),
+        ...(hideFooterFlag ? { hideFooter: true } : {}),
       });
       return NextResponse.json({ count: 1, dispatched: [log] });
     }
@@ -164,6 +194,12 @@ export async function POST(request: Request) {
         ...(bodyIsHtmlFlag ? { bodyIsHtml: true } : {}),
         ...(sendAtIso ? { sendAt: sendAtIso } : {}),
         ...(unsubscribeFooterFlag !== undefined ? { unsubscribeFooter: unsubscribeFooterFlag } : {}),
+        ...(themeIdClean ? { themeId: themeIdClean } : {}),
+        ...(themeOverridesClean ? { themeOverrides: themeOverridesClean } : {}),
+        ...(batchNameClean ? { batchName: batchNameClean } : {}),
+        ...(isGreetingCardFlag ? { isGreetingCard: true } : {}),
+        ...(hideHeaderFlag ? { hideHeader: true } : {}),
+        ...(hideFooterFlag ? { hideFooter: true } : {}),
       });
       dispatchedLogs.push(log);
     }
