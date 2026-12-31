@@ -20,8 +20,12 @@ export async function dispatchAnnouncementEmails(announcement: any): Promise<boo
     ]);
 
     const authorName = announcement.authorName || 'LEADS Admin';
-    const recipients = resolveAnnouncementRecipients(announcement.scope, members, events)
-      .filter((m) => !!m.email);
+    const recipients = resolveAnnouncementRecipients(
+      announcement.scope,
+      members,
+      events,
+      Array.isArray(announcement.recipientIds) ? announcement.recipientIds : undefined
+    ).filter((m) => !!m.email && m.status !== 'Terminated' && !m.terminatedAt);
 
     if (recipients.length === 0) {
       return false;

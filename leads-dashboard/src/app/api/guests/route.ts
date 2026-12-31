@@ -2,16 +2,19 @@ import { NextResponse } from 'next/server';
 import { readCollection, mutateCollection } from '@/lib/server-db';
 import { saveBase64File } from '@/lib/file-storage';
 import { requireSession, ForbiddenError } from '@/lib/session';
-import { getAccessLevelSettingsServer, canAccessGuestDirectory } from '@/lib/permissions-server';
+import { getAccessLevelSettingsServer, canAccessGuestDirectory, canViewGuestRecord } from '@/lib/permissions-server';
 import { apiError } from '@/lib/api-error';
 
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 
 export async function GET(request: Request) {
   try {
-    await requireSession(request);
-    const guests = await readCollection('guests');
-    return NextResponse.json(guests);
+    const actor = await requireSession(request);
+    const settings = await getAccessLevelSettingsServer();
+    if (!canAccessGuestDirectory(actor, settings)) throw new ForbiddenError();
+    const guests = await readCollection<any>('guests');
+    const visible = guests.filter((g) => canViewGuestRecord(g, actor, settings));
+    return NextResponse.json(visible);
   } catch (err: any) {
     return apiError(err, 'guests-api-get', 500);
   }
@@ -60,13 +63,16 @@ export async function POST(request: Request) {
     delete guest.visitingCardBackData;
     delete guest.visitingCardBackFileName;
 
+    if (!guest.createdBy) {
+      guest.createdBy = actor.email || actor.id || actor.name;
+    }
+
     const updated = await mutateCollection('guests', (current) => {
       const idx = current.findIndex((g: any) => g.id === guest.id);
       if (idx >= 0) {
-        current[idx] = guest;
-        return [...current];
+        throw new Error('A guest record with this ID already exists. Use PATCH to update an existing guest.');
       }
-      return [guest, ...current];
+      return [{ ...guest, createdAt: guest.createdAt || new Date().toISOString() }, ...current];
     });
 
     const created = updated.find((g: any) => g.id === guest.id);

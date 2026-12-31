@@ -41,6 +41,7 @@ import { ComposedAttachment, filesToAttachments, formatBytes, buildAttachmentNot
 import { MailMergeGrid } from '@/components/mail-merge-grid';
 import { MailMergeRichEditor, type MailMergeRichEditorHandle } from '@/components/mail-merge-rich-editor';
 import { applyMailMerge, findUnknownPlaceholders, htmlToPlainText, isValidEmail, plainTextToHtml } from '@/lib/mail-merge';
+import { filterMembers, getMemberFilterOptions } from '@/lib/member-filters';
 import { SAFE_EMAIL_FONT_STACKS, type EmailTheme, type EmailThemeFooterStyle, type EmailThemeHeaderStyle } from '@/lib/email-themes';
 import {
   GreetingCardComposer,
@@ -80,6 +81,9 @@ interface MailMergeDraft {
   bgPick: EmailBackgroundPick;
   sendMode: SendMode;
   sendAt: string;
+  paceMode?: 'gap' | 'finish_by';
+  paceGapSeconds?: number;
+  paceFinishBy?: string;
   unsubscribeFooter: boolean;
   batchName?: string;
   selectedThemeId?: string;
@@ -109,6 +113,9 @@ export default function GuestInvitesPage() {
   // Sending options & confirmation
   const [sendMode, setSendMode] = useState<SendMode>('now');
   const [sendAt, setSendAt] = useState('');
+  const [paceMode, setPaceMode] = useState<'gap' | 'finish_by'>('gap');
+  const [paceGapSeconds, setPaceGapSeconds] = useState<number>(2);
+  const [paceFinishBy, setPaceFinishBy] = useState<string>('');
   const [unsubscribeFooter, setUnsubscribeFooter] = useState(false);
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
 
@@ -132,6 +139,11 @@ export default function GuestInvitesPage() {
   const [pickerTab, setPickerTab] = useState<'guests' | 'members'>('guests');
   const [pickerSearch, setPickerSearch] = useState('');
   const [pickerSelectedIds, setPickerSelectedIds] = useState<Set<string>>(new Set());
+  const [memberDivision, setMemberDivision] = useState('ALL');
+  const [memberCampus, setMemberCampus] = useState('ALL');
+  const [memberDepartment, setMemberDepartment] = useState('ALL');
+  const [memberProgram, setMemberProgram] = useState('ALL');
+  const [memberStatus, setMemberStatus] = useState('ALL');
 
   const [badgeOption, setBadgeOption] = useState<string>('NONE');
   const [customBadgeText, setCustomBadgeText] = useState<string>('');
@@ -211,6 +223,11 @@ export default function GuestInvitesPage() {
         if (parsed.bgPick) setBgPick(parsed.bgPick);
         if (parsed.sendMode === 'now' || parsed.sendMode === 'later') setSendMode(parsed.sendMode);
         if (typeof parsed.sendAt === 'string') setSendAt(parsed.sendAt);
+        if (parsed.paceMode === 'gap' || parsed.paceMode === 'finish_by') setPaceMode(parsed.paceMode);
+        if (typeof parsed.paceGapSeconds === 'number' && Number.isFinite(parsed.paceGapSeconds)) {
+          setPaceGapSeconds(Math.max(2, Math.round(parsed.paceGapSeconds)));
+        }
+        if (typeof parsed.paceFinishBy === 'string') setPaceFinishBy(parsed.paceFinishBy);
         if (typeof parsed.unsubscribeFooter === 'boolean') setUnsubscribeFooter(parsed.unsubscribeFooter);
         if (typeof parsed.batchName === 'string') setBatchName(parsed.batchName);
         if (typeof parsed.selectedThemeId === 'string') setSelectedThemeId(parsed.selectedThemeId);
@@ -281,6 +298,9 @@ export default function GuestInvitesPage() {
           bgPick,
           sendMode,
           sendAt,
+          paceMode,
+          paceGapSeconds,
+          paceFinishBy,
           unsubscribeFooter,
           batchName,
           selectedThemeId,
@@ -309,6 +329,9 @@ export default function GuestInvitesPage() {
     bgPick,
     sendMode,
     sendAt,
+    paceMode,
+    paceGapSeconds,
+    paceFinishBy,
     unsubscribeFooter,
     batchName,
     selectedThemeId,
@@ -334,6 +357,9 @@ export default function GuestInvitesPage() {
     setBgPick(DEFAULT_BACKGROUND_PICK);
     setSendMode('now');
     setSendAt('');
+    setPaceMode('gap');
+    setPaceGapSeconds(2);
+    setPaceFinishBy('');
     setUnsubscribeFooter(false);
     setBatchName('');
     setSelectedThemeId('');
@@ -382,16 +408,38 @@ export default function GuestInvitesPage() {
     );
   });
 
-  const filteredMembers = eligibleMembers.filter((m) => {
-    const q = pickerSearch.toLowerCase();
-    if (!q) return true;
-    return (
-      m.name.toLowerCase().includes(q) ||
-      (m.department || '').toLowerCase().includes(q) ||
-      (m.role || '').toLowerCase().includes(q) ||
-      (m.email || '').toLowerCase().includes(q)
-    );
-  });
+  const memberFilterOptions = useMemo(
+    () => getMemberFilterOptions(eligibleMembers),
+    [eligibleMembers]
+  );
+
+  const filteredMembers = useMemo(
+    () =>
+      filterMembers(eligibleMembers, {
+        search: pickerSearch,
+        division: memberDivision,
+        campus: memberCampus,
+        department: memberDepartment,
+        program: memberProgram,
+        status: memberStatus,
+      }),
+    [eligibleMembers, pickerSearch, memberDivision, memberCampus, memberDepartment, memberProgram, memberStatus]
+  );
+
+  const hasActiveMemberFilters =
+    memberDivision !== 'ALL' ||
+    memberCampus !== 'ALL' ||
+    memberDepartment !== 'ALL' ||
+    memberProgram !== 'ALL' ||
+    memberStatus !== 'ALL';
+
+  const clearMemberFilters = () => {
+    setMemberDivision('ALL');
+    setMemberCampus('ALL');
+    setMemberDepartment('ALL');
+    setMemberProgram('ALL');
+    setMemberStatus('ALL');
+  };
 
   const openPicker = (tab: 'guests' | 'members' = 'guests') => {
     setPickerSearch('');
@@ -560,12 +608,44 @@ export default function GuestInvitesPage() {
 
   const isCardMode = composeMode === 'card';
   const scheduleValid = sendMode === 'now' || (Boolean(sendAt) && !Number.isNaN(Date.parse(sendAt)) && Date.parse(sendAt) > Date.now());
+
+  // Sending pace calculations (default 2s gap, minimum 2s; hidden for 1 recipient)
+  const MIN_PACE_GAP_SEC = 2;
+  const BUFFER_DEFAULT_MS = 10 * 60 * 1000;
+  const recipientCount = validRecipients.length;
+  const paceStartMs =
+    sendMode === 'later' && sendAt && !Number.isNaN(Date.parse(sendAt))
+      ? Date.parse(sendAt)
+      : Date.now() + BUFFER_DEFAULT_MS;
+  const earliestFinishMs = recipientCount > 1 ? paceStartMs + (recipientCount - 1) * MIN_PACE_GAP_SEC * 1000 : paceStartMs;
+  const parsedFinishMs = paceFinishBy ? Date.parse(paceFinishBy) : NaN;
+  const effectiveGapSec =
+    recipientCount <= 1
+      ? 0
+      : paceMode === 'gap'
+        ? Math.max(MIN_PACE_GAP_SEC, Number.isFinite(paceGapSeconds) ? paceGapSeconds : MIN_PACE_GAP_SEC)
+        : Number.isFinite(parsedFinishMs)
+          ? (parsedFinishMs - paceStartMs) / (recipientCount - 1) / 1000
+          : NaN;
+  const paceValid =
+    recipientCount <= 1 ||
+    (paceMode === 'gap'
+      ? Number.isFinite(paceGapSeconds) && paceGapSeconds >= MIN_PACE_GAP_SEC
+      : Number.isFinite(effectiveGapSec) && effectiveGapSec >= MIN_PACE_GAP_SEC);
+  const paceFinishMs =
+    recipientCount <= 1
+      ? paceStartMs
+      : paceMode === 'gap'
+        ? paceStartMs + (recipientCount - 1) * effectiveGapSec * 1000
+        : parsedFinishMs;
+
   const canSend =
     !isSending &&
     validRecipients.length > 0 &&
     subject.trim().length > 0 &&
     (isCardMode ? appliedCard !== null : body.trim().length > 0 || bodyPlainEquivalent.trim().length > 0) &&
-    scheduleValid;
+    scheduleValid &&
+    paceValid;
 
   const handleConfirmSend = async () => {
     setIsConfirmOpen(false);
@@ -578,9 +658,11 @@ export default function GuestInvitesPage() {
     let sent = 0;
     let failed = 0;
     const isScheduled = sendMode === 'later' && sendAt;
+    const startMs = isScheduled ? Date.parse(sendAt) : Date.now() + BUFFER_DEFAULT_MS;
+    const gapMs = validRecipients.length > 1 ? Math.max(2000, Math.round(effectiveGapSec * 1000)) : 0;
     const sendAtIso = isScheduled ? new Date(sendAt).toISOString() : undefined;
     const task = beginTask({
-      label: `${isScheduled ? 'Scheduling' : 'Sending'} ${validRecipients.length} guest invite${validRecipients.length === 1 ? '' : 's'}`,
+      label: `${isScheduled ? 'Scheduling' : 'Queuing'} ${validRecipients.length} guest invite${validRecipients.length === 1 ? '' : 's'}`,
       total: validRecipients.length,
     });
 
@@ -591,7 +673,7 @@ export default function GuestInvitesPage() {
       contentType,
     }));
     const useCard = composeMode === 'card' && appliedCard !== null;
-    const payloadAttachments = useCard
+    const sharedAttachments = useCard
       ? [
           ...baseAttachments,
           ...appliedCard.slices.map(({ filename, contentBase64, contentType, cid }) => ({
@@ -610,7 +692,7 @@ export default function GuestInvitesPage() {
         : undefined;
     const trimmedBatchName = batchName.trim();
 
-    for (const recipient of validRecipients) {
+    const batchRecipients = validRecipients.map((recipient, i) => {
       const mergedSubject = applyMailMerge(subject, recipient);
       const mergedBody = useCard ? appliedCard.html : applyMailMerge(body, recipient);
       const mergedPlain = useCard
@@ -618,40 +700,52 @@ export default function GuestInvitesPage() {
         : bodyIsHtml
           ? htmlToPlainText(mergedBody) || mergedBody
           : mergedBody;
+      return {
+        to: recipient.email.trim(),
+        subject: mergedSubject,
+        bodyText: mergedPlain,
+        ...(bodyIsHtml ? { bodyHtml: mergedBody } : {}),
+        sendAt: new Date(startMs + i * gapMs).toISOString(),
+      };
+    });
 
-      try {
-        const res = await fetch('/api/email/send', {
-          method: 'POST',
-          headers: authHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            scope: 'SINGLE',
-            recipientEmail: recipient.email.trim(),
-            subject: mergedSubject,
-            bodyText: mergedPlain,
-            ...(bodyIsHtml ? { bodyHtml: mergedBody, bodyIsHtml: true } : {}),
-            category: 'GUEST_INVITE',
-            badgeText: resolvedBadgeText,
-            background: backgroundChoiceFor(bgPick),
-            attachments: payloadAttachments,
-            ...(selectedThemeId ? { themeId: selectedThemeId } : {}),
-            ...(effectiveOverrides ? { themeOverrides: effectiveOverrides } : {}),
-            ...(useCard ? { isGreetingCard: true } : {}),
-            ...(trimmedBatchName ? { batchName: trimmedBatchName } : {}),
-            ...(sendAtIso ? { sendAt: sendAtIso } : {}),
-            unsubscribeFooter,
-          }),
-        });
-        if (res.ok) sent++;
-        else failed++;
-      } catch {
-        failed++;
+    try {
+      const res = await fetch('/api/email/send', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          scope: 'BATCH',
+          recipients: batchRecipients,
+          sharedAttachments,
+          gapMs,
+          category: 'GUEST_INVITE',
+          badgeText: resolvedBadgeText,
+          background: backgroundChoiceFor(bgPick),
+          ...(bodyIsHtml ? { bodyIsHtml: true } : {}),
+          ...(selectedThemeId ? { themeId: selectedThemeId } : {}),
+          ...(effectiveOverrides ? { themeOverrides: effectiveOverrides } : {}),
+          ...(useCard ? { isGreetingCard: true } : {}),
+          ...(trimmedBatchName ? { batchName: trimmedBatchName } : {}),
+          ...(sendAtIso ? { sendAt: sendAtIso } : {}),
+          unsubscribeFooter,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        sent = typeof data.count === 'number' ? data.count : batchRecipients.length;
+        failed = Math.max(0, batchRecipients.length - sent);
+      } else {
+        failed = batchRecipients.length;
       }
-      setSendProgress((prev) => ({ ...prev, sent, failed }));
-      task.progress(sent + failed, `${sent} ${isScheduled ? 'scheduled' : 'sent'}${failed ? `, ${failed} failed` : ''}`);
+    } catch {
+      failed = batchRecipients.length;
     }
 
+    setSendProgress({ sent, failed, total: validRecipients.length });
+    task.progress(sent + failed, `${sent} ${isScheduled ? 'scheduled' : 'queued'}${failed ? `, ${failed} failed` : ''}`);
+
     setIsSending(false);
-    const verb = isScheduled ? 'scheduled' : 'sent';
+    const verb = isScheduled ? 'scheduled' : 'queued';
     task.finish(
       failed === 0
         ? `All ${sent} invite${sent === 1 ? '' : 's'} ${verb}.`
@@ -661,12 +755,12 @@ export default function GuestInvitesPage() {
     logAuditEvent(
       'GUEST_INVITES_SENT',
       user?.name || 'Centre Head',
-      `${isScheduled ? 'Scheduled' : 'Sent'} ${sent} mail-merge email(s) (${failed} failed) — subject: "${subject.trim()}"`,
+      `${isScheduled ? 'Scheduled' : 'Queued'} ${sent} mail-merge email(s) (${failed} failed) — subject: "${subject.trim()}"`,
       user?.email
     );
     setResultMsg(
       failed === 0
-        ? { type: 'success', text: `All ${sent} invite(s) ${verb} successfully.` }
+        ? { type: 'success', text: `All ${sent} invite(s) ${verb} successfully (paced ${gapMs ? `${(gapMs / 1000).toFixed(1)}s apart` : 'single mail'}).` }
         : { type: 'error', text: `${sent} ${verb}, ${failed} failed. Check Email Management > Outbox for details.` }
     );
   };
@@ -1316,6 +1410,77 @@ export default function GuestInvitesPage() {
                   </div>
                 )}
 
+                {recipientCount > 1 && (
+                  <div className="space-y-2 pt-2 border-t border-theme-border/20">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-theme-text-primary">Sending pace</span>
+                      <div className="inline-flex items-center gap-1 bg-theme-border/20 rounded-lg p-0.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setPaceMode('gap')}
+                          className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer ${
+                            paceMode === 'gap' ? 'bg-accent text-white' : 'text-theme-text-secondary'
+                          }`}
+                        >
+                          Set the gap
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPaceMode('finish_by')}
+                          className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer ${
+                            paceMode === 'finish_by' ? 'bg-accent text-white' : 'text-theme-text-secondary'
+                          }`}
+                        >
+                          Finish by
+                        </button>
+                      </div>
+                    </div>
+
+                    {paceMode === 'gap' ? (
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="number"
+                            min={MIN_PACE_GAP_SEC}
+                            step={1}
+                            value={paceGapSeconds}
+                            onChange={(e) => setPaceGapSeconds(Number(e.target.value))}
+                            className="w-24 px-2.5 py-1.5 bg-theme-background/50 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent"
+                          />
+                          <span className="text-[11px] text-theme-text-secondary">seconds between mails (min 2s)</span>
+                        </div>
+                        {paceValid ? (
+                          <p className="text-[11px] text-theme-text-secondary">
+                            All {recipientCount} mails will be sent by{' '}
+                            <strong className="text-theme-text-primary">{new Date(paceFinishMs).toLocaleString()}</strong>
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-danger">Gap must be at least {MIN_PACE_GAP_SEC} seconds.</p>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="space-y-1">
+                        <input
+                          type="datetime-local"
+                          value={paceFinishBy}
+                          onChange={(e) => setPaceFinishBy(e.target.value)}
+                          className="w-full px-3 py-2 bg-theme-background/50 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent"
+                        />
+                        {paceValid ? (
+                          <p className="text-[11px] text-theme-text-secondary">
+                            Computed gap: <strong className="text-theme-text-primary">{effectiveGapSec.toFixed(1)}s</strong> between mails.
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-danger">
+                            Earliest valid finish time is{' '}
+                            <strong>{new Date(earliestFinishMs).toLocaleString()}</strong> (2s minimum gap).
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <label className="block space-y-1">
                   <span className="text-[11px] font-medium text-theme-text-secondary">Batch name (optional)</span>
                   <input
@@ -1529,9 +1694,29 @@ export default function GuestInvitesPage() {
               <div className="flex justify-between gap-2">
                 <span className="text-theme-text-secondary">Delivery:</span>
                 <span className="font-semibold text-theme-text-primary">
-                  {sendMode === 'later' && sendAt ? `Scheduled (${new Date(sendAt).toLocaleString()})` : 'Immediately'}
+                  {sendMode === 'later' && sendAt ? `Scheduled (${new Date(sendAt).toLocaleString()})` : 'Immediately (after buffer)'}
                 </span>
               </div>
+              {recipientCount > 1 && (
+                <>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-theme-text-secondary">Start:</span>
+                    <span className="font-semibold text-theme-text-primary">{new Date(paceStartMs).toLocaleString()}</span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-theme-text-secondary">Finish:</span>
+                    <span className="font-semibold text-theme-text-primary">
+                      {Number.isFinite(paceFinishMs) ? new Date(paceFinishMs).toLocaleString() : '—'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-theme-text-secondary">Gap:</span>
+                    <span className="font-semibold text-theme-text-primary">
+                      {Number.isFinite(effectiveGapSec) ? `${effectiveGapSec.toFixed(1)}s` : '—'}
+                    </span>
+                  </div>
+                </>
+              )}
               <div className="flex justify-between gap-2">
                 <span className="text-theme-text-secondary">Attachments:</span>
                 <span className="font-semibold text-theme-text-primary">{attachments.length} file(s)</span>
@@ -1625,6 +1810,77 @@ export default function GuestInvitesPage() {
                 className="w-full bg-transparent border-0 focus:outline-none focus:ring-0 text-xs text-theme-text-primary placeholder-theme-text-secondary"
               />
             </div>
+
+            {pickerTab === 'members' && (
+              <div className="space-y-2">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  <select
+                    value={memberDivision}
+                    onChange={(e) => setMemberDivision(e.target.value)}
+                    aria-label="Filter by division"
+                    className="rounded-lg border border-theme-card-border bg-theme-background/50 px-2 py-1.5 text-[11px] text-theme-text-primary"
+                  >
+                    <option value="ALL">All divisions</option>
+                    {memberFilterOptions.divisions.map((d) => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                  </select>
+                  <select
+                    value={memberCampus}
+                    onChange={(e) => setMemberCampus(e.target.value)}
+                    aria-label="Filter by campus"
+                    className="rounded-lg border border-theme-card-border bg-theme-background/50 px-2 py-1.5 text-[11px] text-theme-text-primary"
+                  >
+                    <option value="ALL">All campuses</option>
+                    {memberFilterOptions.campuses.map((c) => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                  <select
+                    value={memberDepartment}
+                    onChange={(e) => setMemberDepartment(e.target.value)}
+                    aria-label="Filter by department"
+                    className="rounded-lg border border-theme-card-border bg-theme-background/50 px-2 py-1.5 text-[11px] text-theme-text-primary"
+                  >
+                    <option value="ALL">All departments</option>
+                    {memberFilterOptions.departments.map((d) => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                  </select>
+                  <select
+                    value={memberProgram}
+                    onChange={(e) => setMemberProgram(e.target.value)}
+                    aria-label="Filter by program"
+                    className="rounded-lg border border-theme-card-border bg-theme-background/50 px-2 py-1.5 text-[11px] text-theme-text-primary"
+                  >
+                    <option value="ALL">All programs</option>
+                    {memberFilterOptions.programs.map((p) => (
+                      <option key={p} value={p}>{p}</option>
+                    ))}
+                  </select>
+                  <select
+                    value={memberStatus}
+                    onChange={(e) => setMemberStatus(e.target.value)}
+                    aria-label="Filter by status"
+                    className="rounded-lg border border-theme-card-border bg-theme-background/50 px-2 py-1.5 text-[11px] text-theme-text-primary"
+                  >
+                    <option value="ALL">All statuses</option>
+                    {memberFilterOptions.statuses.map((s) => (
+                      <option key={s} value={s}>{s.replace(/_/g, ' ')}</option>
+                    ))}
+                  </select>
+                  {hasActiveMemberFilters && (
+                    <button
+                      type="button"
+                      onClick={clearMemberFilters}
+                      className="rounded-lg border border-danger/30 bg-danger/10 px-2 py-1.5 text-[11px] font-semibold text-danger hover:bg-danger/20 cursor-pointer"
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             <div className="flex items-center justify-between gap-2 px-1 text-[11px] text-theme-text-secondary">
               <span>

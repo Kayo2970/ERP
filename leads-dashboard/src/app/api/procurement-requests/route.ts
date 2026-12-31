@@ -1,12 +1,47 @@
 import { NextResponse } from 'next/server';
 import { readCollection, mutateCollection } from '@/lib/server-db';
 import { fanOutAutoApproval, resolveCentreHeadAdvisorPanel } from '@/lib/approval-sync';
-import { requireSession } from '@/lib/session';
+import { requireSession, ForbiddenError } from '@/lib/session';
 import { apiError } from '@/lib/api-error';
 
 import { canDecideProcurementRequest, getAccessLevelSettingsServer } from '@/lib/permissions-server';
 import { resolveMemberApproverOverride } from '@/lib/approval-gate';
 import { enqueueTaskEmailNotification } from '@/lib/task-email-queue';
+
+function procurementTaskScore(t: any): number {
+  let score = 0;
+  if (t.status === 'Completed') score += 100;
+  else if (t.status && t.status !== 'Assigned' && t.status !== 'Pending') score += 50;
+  if (t.notes || t.comments || t.completionNotes || t.submission || t.briefNotes) score += 20;
+  if (t.decidedAt || t.updatedAt) score += 10;
+  if (t.procurementId) score += 1;
+  return score;
+}
+
+function deduplicateProcurementTasks(tasks: any[]): any[] {
+  const byProcId = new Map<string, any[]>();
+  const others: any[] = [];
+  for (const t of tasks || []) {
+    const pid = t.procurementId || (typeof t.id === 'string' && t.id.startsWith('task_procurement_') ? t.id.slice('task_procurement_'.length) : '');
+    if (pid && (t.isProcurement || t.workflowType === 'procurement' || t.id?.startsWith('task_procurement_'))) {
+      const list = byProcId.get(pid) || [];
+      list.push(t);
+      byProcId.set(pid, list);
+    } else {
+      others.push(t);
+    }
+  }
+  const kept: any[] = [];
+  for (const list of byProcId.values()) {
+    if (list.length === 1) {
+      kept.push(list[0]);
+    } else {
+      list.sort((a, b) => procurementTaskScore(b) - procurementTaskScore(a));
+      kept.push(list[0]);
+    }
+  }
+  return [...others, ...kept];
+}
 
 function summarizeItems(items: any[]): string {
   if (!Array.isArray(items) || items.length === 0) return 'materials';
@@ -43,15 +78,31 @@ export async function POST(request: Request) {
     const id = item.id || 'proc_' + Date.now();
     const taskId = `task_procurement_${id}`;
 
+    // Ownership guard & post-approval lock for POST-with-existing-id upserts.
+    const existingList = await readCollection<any>('procurementRequests');
+    const existing = item.id ? existingList.find((r: any) => r.id === item.id) : undefined;
+    if (existing) {
+      const isOwner = existing.requesterId === actor.id || (existing.requesterEmail && actor.email && existing.requesterEmail.toLowerCase() === actor.email.toLowerCase());
+      if (!isOwner && !isAutoApprover) {
+        throw new ForbiddenError("You don't have permission to overwrite another member's procurement request.");
+      }
+      if ((existing.status === 'Approved' || existing.status === 'Completed') && !isAutoApprover) {
+        return NextResponse.json({ error: 'Items cannot be changed after the procurement request has been approved.' }, { status: 403 });
+      }
+    }
+
     const newRequest = {
       ...item,
       id,
+      requesterId: existing?.requesterId || actor.id,
+      requesterEmail: existing?.requesterEmail || actor.email,
+      requesterName: existing?.requesterName || actor.name,
       status: isAutoApprover ? 'Approved' : 'Pending',
       decidedBy: isAutoApprover ? actor.name : undefined,
       decidedAt: isAutoApprover ? new Date().toISOString() : undefined,
       decisionNotes: isAutoApprover ? 'Auto-approved (created by Centre Head / Advisor / Super User)' : undefined,
       procurementTaskId: isAutoApprover ? taskId : undefined,
-      submittedAt: item.submittedAt || new Date().toISOString(),
+      submittedAt: existing?.submittedAt || item.submittedAt || new Date().toISOString(),
     };
 
     const updated = await mutateCollection('procurementRequests', (current) => {
@@ -117,9 +168,10 @@ export async function POST(request: Request) {
       };
 
       await mutateCollection('tasks', (current) => {
-        const idx = current.findIndex((t: any) => t.id === taskId);
-        if (idx >= 0) return current;
-        return [procurementTask, ...current];
+        const deduped = deduplicateProcurementTasks(current || []);
+        const exists = deduped.some((t: any) => t.id === taskId || t.procurementId === id);
+        if (exists) return deduped;
+        return [procurementTask, ...deduped];
       });
 
       if (centreHead?.email) {

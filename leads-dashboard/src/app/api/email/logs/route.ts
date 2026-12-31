@@ -4,6 +4,7 @@ import {
   EmailLog,
   sweepExpiredBufferedEmails,
   deleteEmailLog,
+  deleteEmailLogsBatch,
   clearEmailLogs,
   retryFailedEmail,
   retryAllFailedEmails,
@@ -26,13 +27,17 @@ const SWEEP_EVERY_MS = 15000;
 
 async function loadRows(fresh: boolean) {
   if (!fresh && cache && Date.now() - cache.at < CACHE_TTL_MS) return cache;
-  const all = (await readCollection<EmailLog>('emails')) || [];
+  const [allRaw, queueRaw] = await Promise.all([
+    readCollection<EmailLog>('emails'),
+    readCollection<EmailLog>('emailQueue'),
+  ]);
+  const all = allRaw || [];
   const counts = { total: all.length, sent: 0, buffered: 0, failed: 0 };
   for (const l of all) {
     if (l.status === 'SENT') counts.sent++;
-    else if (l.status === 'BUFFERED') counts.buffered++;
     else if (l.status === 'FAILED') counts.failed++;
   }
+  counts.buffered = (queueRaw || []).filter((q) => q.status === 'BUFFERED').length || all.filter((l) => l.status === 'BUFFERED').length;
   // bodyHtml is the heaviest field and the list/inspect UI only uses bodyText.
   const rows: SlimLog[] = all
     .map(({ bodyHtml: _bodyHtml, ...rest }) => rest)
@@ -147,8 +152,16 @@ export async function DELETE(request: Request) {
     }
     const params = new URL(request.url).searchParams;
     const id = params.get('id');
+    const idsParam = params.get('ids');
     const all = params.get('all');
     const includeBuffered = params.get('includeBuffered') === 'true';
+
+    if (idsParam) {
+      const ids = idsParam.split(',').map((s) => s.trim()).filter(Boolean);
+      const count = await deleteEmailLogsBatch(ids);
+      cache = null;
+      return NextResponse.json({ success: true, count });
+    }
 
     if (all === 'true') {
       const count = await clearEmailLogs(includeBuffered);

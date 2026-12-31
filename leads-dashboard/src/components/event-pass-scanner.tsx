@@ -54,11 +54,21 @@ export function EventPassScanner({
     pass?: EventPassItem;
     status?: string;
     isAlreadyCheckedIn?: boolean;
+    alreadyCheckedInToday?: boolean;
+    isWrongDay?: boolean;
+    isCancelled?: boolean;
+    pendingApproval?: boolean;
+    needsDaySelection?: boolean;
+    autoCheckedIn?: boolean;
+    checkedInDay?: string;
     reason?: string;
   } | null>(null);
   const [checkInError, setCheckInError] = useState('');
 
   const [checkInSuccess, setCheckInSuccess] = useState(false);
+  // Volunteer mobile confirmation pop-up (auto-closes after ~5s)
+  const [validPopup, setValidPopup] = useState<EventPassItem | null>(null);
+  const popupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Multi-day Attendance State
   const [availableDays, setAvailableDays] = useState<string[]>([]);
@@ -140,13 +150,47 @@ export function EventPassScanner({
       });
 
       const data = await res.json();
-      if (res.ok && data.valid) {
+      if (data.pendingApproval) {
+        setVerificationResult({
+          valid: false,
+          pendingApproval: true,
+          pass: data.pass,
+          reason: data.reason || 'Contact supervisor — this pass is still awaiting approval.',
+        });
+      } else if (res.ok && data.valid) {
         setVerificationResult({
           valid: true,
           pass: data.pass,
           status: data.status,
           isAlreadyCheckedIn: data.isAlreadyCheckedIn,
+          alreadyCheckedInToday: data.alreadyCheckedInToday,
+          isWrongDay: data.isWrongDay,
+          isCancelled: data.isCancelled,
+          needsDaySelection: data.needsDaySelection,
+          autoCheckedIn: data.autoCheckedIn,
+          checkedInDay: data.checkedInDay,
+          reason: data.reason,
         });
+
+        if (data.autoCheckedIn && data.pass) {
+          const updated: EventPassItem = data.pass;
+          const cached = getEventPasses();
+          const idx = cached.findIndex((p) => p.id === updated.id);
+          if (idx >= 0) {
+            cached[idx] = updated;
+            saveEventPasses(cached);
+          }
+          setCheckInSuccess(true);
+          if (onPassCheckedIn) onPassCheckedIn(updated);
+
+          // Show quick volunteer pop-up with guest details + "Valid" / "Checked in", auto-close after ~5s
+          if (popupTimerRef.current) clearTimeout(popupTimerRef.current);
+          setValidPopup(updated);
+          popupTimerRef.current = setTimeout(() => {
+            setValidPopup(null);
+            popupTimerRef.current = null;
+          }, 5000);
+        }
       } else {
         setVerificationResult({
           valid: false,
@@ -357,6 +401,7 @@ export function EventPassScanner({
   useEffect(() => {
     return () => {
       stopCamera();
+      if (popupTimerRef.current) clearTimeout(popupTimerRef.current);
     };
   }, [stopCamera]);
 
@@ -644,7 +689,28 @@ export function EventPassScanner({
                 {/* Header Status */}
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    {isAllAttended ? (
+                    {verificationResult.autoCheckedIn ? (
+                      <>
+                        <CheckCircle2 className="h-5 w-5 text-emerald-400 shrink-0" />
+                        <span className="font-bold text-emerald-300 text-sm">
+                          Valid — {pass.attendeeName} Checked in
+                        </span>
+                      </>
+                    ) : verificationResult.alreadyCheckedInToday ? (
+                      <>
+                        <AlertTriangle className="h-5 w-5 text-amber-400 shrink-0" />
+                        <span className="font-bold text-amber-300 text-sm">
+                          Already checked in today
+                        </span>
+                      </>
+                    ) : verificationResult.isWrongDay ? (
+                      <>
+                        <AlertTriangle className="h-5 w-5 text-amber-400 shrink-0" />
+                        <span className="font-bold text-amber-300 text-sm">
+                          {verificationResult.reason || `Not valid today (${formatValidDaysLabel(validDays)})`}
+                        </span>
+                      </>
+                    ) : isAllAttended ? (
                       <>
                         <CheckCircle2 className="h-5 w-5 text-emerald-400 shrink-0" />
                         <span className="font-bold text-emerald-300 text-sm">
@@ -907,7 +973,18 @@ export function EventPassScanner({
                 </div>
               </div>
             );
-          })() : (
+          })() : verificationResult.pendingApproval ? (
+            <div className="p-6 rounded-2xl bg-amber-500/15 border border-amber-500/40 text-amber-200 space-y-1 flex items-center gap-3">
+              <AlertTriangle className="h-6 w-6 text-amber-400 shrink-0" />
+              <div>
+                <div className="font-bold text-amber-200 text-sm">Contact supervisor</div>
+                <div className="text-xs text-amber-300/90">
+                  {verificationResult.pass?.attendeeName ? `${verificationResult.pass.attendeeName} · ` : ''}
+                  {verificationResult.reason || 'This pass is still awaiting approval. Do not check in.'}
+                </div>
+              </div>
+            </div>
+          ) : (
             <div className="p-6 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-300 space-y-2 flex items-center gap-3">
               <XCircle className="h-6 w-6 text-rose-400 shrink-0" />
               <div>
@@ -916,6 +993,35 @@ export function EventPassScanner({
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Volunteer pop-up on valid auto-check-in — auto-closes after ~5 seconds */}
+      {validPopup && (
+        <div
+          className="fixed inset-x-4 bottom-6 sm:inset-auto sm:bottom-6 sm:right-6 sm:w-80 z-50 animate-in fade-in slide-in-from-bottom-4 duration-200"
+          onClick={() => {
+            if (popupTimerRef.current) clearTimeout(popupTimerRef.current);
+            setValidPopup(null);
+          }}
+        >
+          <div className="rounded-2xl bg-emerald-600 text-white p-4 shadow-2xl border border-emerald-300/40 cursor-pointer space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-black text-sm tracking-wide">
+                <CheckCircle2 className="h-5 w-5 text-white shrink-0" />
+                Valid · Checked in
+              </span>
+              <span className="text-[10px] font-mono bg-white/20 px-2 py-0.5 rounded-full">
+                {validPopup.passType}
+              </span>
+            </div>
+            <div className="font-extrabold text-base leading-tight">{validPopup.attendeeName}</div>
+            <div className="text-[11px] text-emerald-50/90 flex items-center justify-between gap-2">
+              <span className="truncate">{validPopup.roomOrVenue || validPopup.eventVenue || validPopup.eventName}</span>
+              <span className="font-mono shrink-0">{validPopup.serialNumber}</span>
+            </div>
+            <div className="text-[10px] text-emerald-100/80 pt-0.5">Tap to dismiss · auto-closes in 5s</div>
+          </div>
         </div>
       )}
     </div>

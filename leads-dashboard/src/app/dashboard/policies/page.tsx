@@ -36,7 +36,15 @@ import {
   AccessLevelSettings,
   ModuleAccessKey,
 } from '@/lib/local-data';
-import { CAPABILITY_CATALOG, MODULE_CATALOG, isCentreHead, isEventsHeadGgCampus, hasCapability, resolveModuleEditOverride, canAccessGroupPolicies } from '@/lib/permissions';
+import {
+  CAPABILITY_CATALOG,
+  MODULE_CATALOG,
+  canAccessGroupPolicies,
+  canGrantPrivilegedAccess,
+  endOfDayIST,
+  PRIVILEGED_ESCALATION_CAPABILITIES,
+  PRIVILEGED_ESCALATION_MODULES,
+} from '@/lib/permissions';
 import { ConfirmModal } from '@/components/ui/confirm-modal';
 import { EmptyState } from '@/components/ui/empty-state';
 import { SearchableSelect } from '@/components/searchable-select';
@@ -49,13 +57,14 @@ function slugifyTag(name: string): string {
   return slug || 'NEW_TAG';
 }
 
-type ModuleAccessGrant = { view?: 'OWN' | 'ALL'; edit?: 'OWN' | 'ALL' | 'NONE' };
+type ModuleAccessGrant = { view?: 'OWN' | 'ALL' | 'NONE'; edit?: 'OWN' | 'ALL' | 'NONE' };
 type ModuleAccessMap = Partial<Record<ModuleAccessKey, ModuleAccessGrant>>;
 
 interface TargetCriteria {
   targetDivisions: MemberDivision[];
   targetTiers: number[];
   targetDesignationKeyword: string;
+  targetDesignationExact?: boolean;
   targetMemberIds: string[];
 }
 
@@ -64,7 +73,9 @@ function memberMatchesCriteria(member: Member, criteria: TargetCriteria): boolea
   if (criteria.targetDivisions.length && criteria.targetDivisions.includes(member.division)) return true;
   if (criteria.targetTiers.length && criteria.targetTiers.includes(member.tier)) return true;
   if (criteria.targetDesignationKeyword.trim()) {
-    if ((member.role || '').toLowerCase().includes(criteria.targetDesignationKeyword.trim().toLowerCase())) return true;
+    const kw = criteria.targetDesignationKeyword.trim().toLowerCase();
+    const role = (member.role || '').trim().toLowerCase();
+    if (criteria.targetDesignationExact ? role === kw : role.includes(kw)) return true;
   }
   return false;
 }
@@ -107,6 +118,7 @@ export default function GroupPoliciesPage() {
   const [targetDivisions, setTargetDivisions] = useState<MemberDivision[]>([]);
   const [targetTiers, setTargetTiers] = useState<number[]>([]);
   const [targetDesignationKeyword, setTargetDesignationKeyword] = useState('');
+  const [targetDesignationExact, setTargetDesignationExact] = useState(false);
   const [targetMemberIds, setTargetMemberIds] = useState<string[]>([]);
   const [enabled, setEnabled] = useState(true);
   // Optional temporary-grant expiry — blank means the policy never expires on
@@ -122,7 +134,7 @@ export default function GroupPoliciesPage() {
   // eventVisibilityScope into moduleAccess.EVENTS.view for display).
   const [moduleAccess, setModuleAccess] = useState<ModuleAccessMap>({});
 
-  const setModuleViewOverride = (key: ModuleAccessKey, view: 'OWN' | 'ALL' | '') => {
+  const setModuleViewOverride = (key: ModuleAccessKey, view: 'OWN' | 'ALL' | 'NONE' | '') => {
     setModuleAccess(prev => {
       const next = { ...prev };
       const entry: ModuleAccessGrant = { ...(next[key] || {}) };
@@ -202,6 +214,7 @@ export default function GroupPoliciesPage() {
   // Super User, Centre Head, and GG Campus Events Head get full access to Group Policy
   // management, as do members holding the MANAGE_GROUP_POLICIES capability or POLICIES edit override.
   const canAccessPolicies = canAccessGroupPolicies(user);
+  const canAssignPrivileged = canGrantPrivilegedAccess(user);
 
   const resetForm = () => {
     setName('');
@@ -212,6 +225,7 @@ export default function GroupPoliciesPage() {
     setTargetDivisions([]);
     setTargetTiers([]);
     setTargetDesignationKeyword('');
+    setTargetDesignationExact(false);
     setTargetMemberIds([]);
     setEnabled(true);
     setExpiresAt('');
@@ -242,6 +256,7 @@ export default function GroupPoliciesPage() {
     setTargetDivisions(policy.targetDivisions || []);
     setTargetTiers(policy.targetTiers || []);
     setTargetDesignationKeyword(policy.targetDesignationKeyword || '');
+    setTargetDesignationExact(!!(policy as any).targetDesignationExact);
     setTargetMemberIds(policy.targetMemberIds || []);
     setEnabled(policy.enabled !== false);
     setExpiresAt(policy.expiresAt ? policy.expiresAt.split('T')[0] : '');
@@ -291,7 +306,7 @@ export default function GroupPoliciesPage() {
     setTargetMemberIds(prev => prev.filter(m => m !== id));
   };
 
-  const draftCriteria: TargetCriteria = { targetDivisions, targetTiers, targetDesignationKeyword, targetMemberIds };
+  const draftCriteria: TargetCriteria = { targetDivisions, targetTiers, targetDesignationKeyword, targetDesignationExact, targetMemberIds };
   const draftMatches = members.filter(m => memberMatchesCriteria(m, draftCriteria));
 
   const memberSearchResults = members.filter(m => {
@@ -308,7 +323,10 @@ export default function GroupPoliciesPage() {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !tag.trim() || capabilities.length === 0) return;
+    const hasModuleOverrides = Object.keys(moduleAccess).length > 0;
+    if (!name.trim() || !tag.trim()) return;
+    // Allow restrict-only policies (no capability grants required if moduleAccess is set)
+    if (capabilities.length === 0 && !hasModuleOverrides) return;
 
     const hasAnyTarget =
       targetDivisions.length > 0 || targetTiers.length > 0 || !!targetDesignationKeyword.trim() || targetMemberIds.length > 0;
@@ -317,34 +335,63 @@ export default function GroupPoliciesPage() {
     if (requiresApproval && approverType === 'SPECIFIC_MEMBER' && !approverMemberId) return;
     if (requiresApproval && approverType === 'POLICY_TAG' && !approverPolicyTagId) return;
 
-    const payload = {
+    const grantsPrivileged =
+      capabilities.some(c => (PRIVILEGED_ESCALATION_CAPABILITIES as readonly string[]).includes(c)) ||
+      PRIVILEGED_ESCALATION_MODULES.some(mod => {
+        const entry = moduleAccess[mod];
+        return entry && (entry.edit === 'ALL' || entry.edit === 'OWN' || entry.view === 'ALL');
+      });
+
+    if (grantsPrivileged && !canAssignPrivileged) {
+      alert('Only a Super User, Centre Head, or Advisor can grant Backup & Restore or Group Policies rights.');
+      return;
+    }
+
+    if (grantsPrivileged) {
+      const confirmed = window.confirm(
+        'Security risk warning: This policy grants high-privilege access (Backup & Restore or Group Policies). Nothing granted here can ever reach Super User level. Are you sure you want to continue?'
+      );
+      if (!confirmed) return;
+    }
+
+    // Use explicit null (not undefined) for cleared fields so JSON.stringify preserves the clear intent
+    const payload: Record<string, any> = {
       tag: tag.trim(),
       name: name.trim(),
-      description: description.trim() || undefined,
+      description: description.trim() || null,
       capabilities,
       targetDivisions,
       targetTiers,
-      targetDesignationKeyword: targetDesignationKeyword.trim() || undefined,
+      targetDesignationKeyword: targetDesignationKeyword.trim() || null,
+      targetDesignationExact: targetDesignationKeyword.trim() ? targetDesignationExact : false,
       targetMemberIds,
       enabled,
-      // Expires at the END of the chosen day, so the policy stays active through
-      // the whole date the admin picked rather than lapsing at midnight.
-      expiresAt: expiresAt ? new Date(`${expiresAt}T23:59:59.999Z`).toISOString() : undefined,
-      // Saving through this form always retires the legacy single-module
-      // flag — moduleAccess.EVENTS carries the same restriction now.
-      eventVisibilityScope: undefined,
-      moduleAccess: Object.keys(moduleAccess).length > 0 ? moduleAccess : undefined,
+      // Expires at the END of the chosen day in India Standard Time (UTC+05:30).
+      expiresAt: expiresAt ? endOfDayIST(expiresAt) : null,
+      eventVisibilityScope: null,
+      moduleAccess: hasModuleOverrides ? moduleAccess : null,
       requiresApproval,
-      approverType: requiresApproval ? approverType : undefined,
-      approverMemberId: requiresApproval && approverType === 'SPECIFIC_MEMBER' ? approverMemberId : undefined,
-      approverPolicyTagId: requiresApproval && approverType === 'POLICY_TAG' ? approverPolicyTagId : undefined,
+      approverType: requiresApproval ? approverType : null,
+      approverMemberId: requiresApproval && approverType === 'SPECIFIC_MEMBER' ? approverMemberId : null,
+      approverPolicyTagId: requiresApproval && approverType === 'POLICY_TAG' ? approverPolicyTagId : null,
     };
 
     if (editingPolicy) {
-      updateGroupPolicy(editingPolicy.id, payload, user?.name || 'Super User');
+      updateGroupPolicy(editingPolicy.id, payload as Partial<GroupPolicy>, user?.name || 'Super User');
       triggerSuccess(`Policy tag "${name}" updated — now applies to ${draftMatches.length} member(s).`);
     } else {
-      addGroupPolicy({ ...payload, createdBy: user?.name || 'Super User' });
+      addGroupPolicy({
+        ...(payload as any),
+        description: payload.description || undefined,
+        targetDesignationKeyword: payload.targetDesignationKeyword || undefined,
+        expiresAt: payload.expiresAt || undefined,
+        eventVisibilityScope: undefined,
+        moduleAccess: payload.moduleAccess || undefined,
+        approverType: payload.approverType || undefined,
+        approverMemberId: payload.approverMemberId || undefined,
+        approverPolicyTagId: payload.approverPolicyTagId || undefined,
+        createdBy: user?.name || 'Super User',
+      });
       triggerSuccess(`Policy tag "${name}" created and applied to ${draftMatches.length} member(s).`);
     }
 
@@ -370,6 +417,7 @@ export default function GroupPoliciesPage() {
   };
 
   const handleSaveAccessSettings = () => {
+    if (!isSuperUser) return;
     setIsSavingAccessSettings(true);
     const updated = updateAccessLevelSettings(
       {
@@ -398,6 +446,7 @@ export default function GroupPoliciesPage() {
         targetDivisions: policy.targetDivisions || [],
         targetTiers: policy.targetTiers || [],
         targetDesignationKeyword: policy.targetDesignationKeyword || '',
+        targetDesignationExact: !!(policy as any).targetDesignationExact,
         targetMemberIds: policy.targetMemberIds || [],
       })
     );
@@ -418,7 +467,13 @@ export default function GroupPoliciesPage() {
     const parts: string[] = [];
     if (policy.targetDivisions?.length) parts.push(`Division: ${policy.targetDivisions.join(', ')}`);
     if (policy.targetTiers?.length) parts.push(`Tier: ${policy.targetTiers.join(', ')}`);
-    if (policy.targetDesignationKeyword) parts.push(`Designation contains "${policy.targetDesignationKeyword}"`);
+    if (policy.targetDesignationKeyword) {
+      parts.push(
+        (policy as any).targetDesignationExact
+          ? `Designation equals "${policy.targetDesignationKeyword}"`
+          : `Designation contains "${policy.targetDesignationKeyword}"`
+      );
+    }
     if (policy.targetMemberIds?.length) parts.push(`${policy.targetMemberIds.length} explicit member(s)`);
     return parts.length ? parts : ['No targeting criteria set'];
   };
@@ -569,7 +624,7 @@ export default function GroupPoliciesPage() {
                     if (!grant?.view && !grant?.edit) return null;
                     const mod = MODULE_CATALOG.find(m => m.key === key);
                     const parts = [
-                      grant.view && `View: ${grant.view === 'ALL' ? 'All' : 'Own Only'}`,
+                      grant.view && `View: ${grant.view === 'ALL' ? 'All' : (grant.view as string) === 'NONE' ? 'None (Blocked)' : 'Own Only'}`,
                       grant.edit && `Edit: ${grant.edit === 'ALL' ? 'All' : grant.edit === 'NONE' ? 'None' : 'Own Only'}`,
                     ].filter(Boolean).join(' · ');
                     return (
@@ -646,9 +701,9 @@ export default function GroupPoliciesPage() {
             <div className="flex items-start gap-2 p-3 bg-danger/5 border border-danger/25 rounded-xl text-[11px] text-theme-text-secondary">
               <ShieldAlert className="h-3.5 w-3.5 text-danger shrink-0 mt-0.5" />
               <span>
-                Changing these values changes who has elevated access across the entire platform, for every account,
-                the moment you save — not just for new logins. Tier 1 (the real Super User) is the one rule that can
-                never be reconfigured, so you can never lock yourself out.
+                {isSuperUser
+                  ? 'Changing these values changes who has elevated access across the entire platform, for every account, the moment you save — not just for new logins. Tier 1 (the real Super User) is the one rule that can never be reconfigured, so you can never lock yourself out.'
+                  : 'Read-only view: Only a Super User can modify Built-in Access Rules. Contact a Super User if a threshold or keyword needs to change.'}
               </span>
             </div>
 
@@ -674,9 +729,10 @@ export default function GroupPoliciesPage() {
               <div className="flex items-center gap-2 text-[11px] text-theme-text-secondary">
                 <span>Tier 1 through</span>
                 <select
+                  disabled={!isSuperUser}
                   value={accessSettings.baseLeadershipMaxTier}
                   onChange={(e) => setAccessSettings({ ...accessSettings, baseLeadershipMaxTier: parseInt(e.target.value, 10) })}
-                  className="px-2.5 py-1 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary focus:outline-none focus:border-accent"
+                  className="px-2.5 py-1 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary focus:outline-none focus:border-accent disabled:opacity-50"
                 >
                   {ALL_TIERS.map(t => <option key={t} value={t}>{t}</option>)}
                 </select>
@@ -690,9 +746,10 @@ export default function GroupPoliciesPage() {
               <div className="flex items-center gap-2 text-[11px] text-theme-text-secondary">
                 <span>Tier equals</span>
                 <select
+                  disabled={!isSuperUser}
                   value={accessSettings.coreCommitteeTier}
                   onChange={(e) => setAccessSettings({ ...accessSettings, coreCommitteeTier: parseInt(e.target.value, 10) })}
-                  className="px-2.5 py-1 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary focus:outline-none focus:border-accent"
+                  className="px-2.5 py-1 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary focus:outline-none focus:border-accent disabled:opacity-50"
                 >
                   {ALL_TIERS.map(t => <option key={t} value={t}>{t}</option>)}
                 </select>
@@ -709,9 +766,10 @@ export default function GroupPoliciesPage() {
                 <span>Job title contains the word</span>
                 <input
                   type="text"
+                  disabled={!isSuperUser}
                   value={accessSettings.headKeyword}
                   onChange={(e) => setAccessSettings({ ...accessSettings, headKeyword: e.target.value })}
-                  className="px-2.5 py-1 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary focus:outline-none focus:border-accent w-28"
+                  className="px-2.5 py-1 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary focus:outline-none focus:border-accent w-28 disabled:opacity-50"
                 />
               </div>
             </div>
@@ -727,18 +785,20 @@ export default function GroupPoliciesPage() {
                   <span>Title contains any of</span>
                   <input
                     type="text"
+                    disabled={!isSuperUser}
                     value={accessSettings.sectorHeadKeywords}
                     onChange={(e) => setAccessSettings({ ...accessSettings, sectorHeadKeywords: e.target.value })}
                     placeholder="comma-separated phrases"
-                    className="px-2.5 py-1 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary focus:outline-none focus:border-accent flex-1"
+                    className="px-2.5 py-1 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary focus:outline-none focus:border-accent flex-1 disabled:opacity-50"
                   />
                 </div>
                 <div className="flex items-center gap-2">
                   <span>...or tier is 1 through</span>
                   <select
+                    disabled={!isSuperUser}
                     value={accessSettings.sectorHeadMaxTier}
                     onChange={(e) => setAccessSettings({ ...accessSettings, sectorHeadMaxTier: parseInt(e.target.value, 10) })}
-                    className="px-2.5 py-1 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary focus:outline-none focus:border-accent"
+                    className="px-2.5 py-1 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary focus:outline-none focus:border-accent disabled:opacity-50"
                   >
                     {ALL_TIERS.map(t => <option key={t} value={t}>{t}</option>)}
                   </select>
@@ -754,9 +814,10 @@ export default function GroupPoliciesPage() {
                 <span>Title or department contains</span>
                 <input
                   type="text"
+                  disabled={!isSuperUser}
                   value={accessSettings.financeKeyword}
                   onChange={(e) => setAccessSettings({ ...accessSettings, financeKeyword: e.target.value })}
-                  className="px-2.5 py-1 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary focus:outline-none focus:border-accent w-28"
+                  className="px-2.5 py-1 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary focus:outline-none focus:border-accent w-28 disabled:opacity-50"
                 />
               </div>
             </div>
@@ -773,24 +834,26 @@ export default function GroupPoliciesPage() {
               </p>
             )}
 
-            <div className="flex items-center gap-2 pt-1">
-              <button
-                onClick={handleSaveAccessSettings}
-                disabled={isSavingAccessSettings}
-                className="flex-1 flex items-center justify-center gap-1.5 py-2.5 bg-accent hover:bg-primary-light text-white font-semibold text-xs rounded-xl transition-all shadow-md shadow-accent/15 cursor-pointer disabled:opacity-50"
-              >
-                <Save className="h-3.5 w-3.5" />
-                {isSavingAccessSettings ? 'Saving...' : 'Save Access Rules'}
-              </button>
-              <button
-                onClick={handleResetAccessSettings}
-                title="Reset the fields above to their defaults (not saved until you click Save)"
-                className="flex items-center gap-1.5 px-4 py-2.5 bg-theme-border/30 hover:bg-theme-border/50 text-theme-text-primary font-semibold text-xs rounded-xl transition-all cursor-pointer"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                Reset to Defaults
-              </button>
-            </div>
+            {isSuperUser && (
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  onClick={handleSaveAccessSettings}
+                  disabled={isSavingAccessSettings}
+                  className="flex-1 flex items-center justify-center gap-1.5 py-2.5 bg-accent hover:bg-primary-light text-white font-semibold text-xs rounded-xl transition-all shadow-md shadow-accent/15 cursor-pointer disabled:opacity-50"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {isSavingAccessSettings ? 'Saving...' : 'Save Access Rules'}
+                </button>
+                <button
+                  onClick={handleResetAccessSettings}
+                  title="Reset the fields above to their defaults (not saved until you click Save)"
+                  className="flex items-center gap-1.5 px-4 py-2.5 bg-theme-border/30 hover:bg-theme-border/50 text-theme-text-primary font-semibold text-xs rounded-xl transition-all cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Reset to Defaults
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -856,12 +919,12 @@ export default function GroupPoliciesPage() {
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <label className="block font-medium text-theme-text-secondary">
-                    Grants These Capabilities * <span className="font-normal">(select at least one)</span>
+                    Grants These Capabilities <span className="font-normal">(optional if Module Access rules are set below)</span>
                   </label>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setCapabilities(CAPABILITY_CATALOG.map(c => c.key))}
+                      onClick={() => setCapabilities(CAPABILITY_CATALOG.filter(c => canAssignPrivileged || !(PRIVILEGED_ESCALATION_CAPABILITIES as readonly string[]).includes(c.key)).map(c => c.key))}
                       className="text-[11px] font-semibold text-accent hover:underline cursor-pointer"
                     >
                       Select All
@@ -881,25 +944,32 @@ export default function GroupPoliciesPage() {
                     <div key={moduleLabel} className="space-y-1.5">
                       <p className="text-[10px] font-bold uppercase tracking-wider text-theme-text-secondary/70">{moduleLabel}</p>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {CAPABILITY_CATALOG.filter(c => c.module === moduleLabel).map(cap => (
+                        {CAPABILITY_CATALOG.filter(c => c.module === moduleLabel).map(cap => {
+                          const isPrivilegedCap = (PRIVILEGED_ESCALATION_CAPABILITIES as readonly string[]).includes(cap.key);
+                          const capDisabled = isPrivilegedCap && !canAssignPrivileged;
+                          return (
                           <label
                             key={cap.key}
-                            title={cap.description}
-                            className={`flex items-start gap-2 p-2.5 rounded-xl border cursor-pointer transition-all ${
-                              capabilities.includes(cap.key)
-                                ? 'bg-accent/10 border-accent/30'
-                                : 'bg-theme-background/20 border-theme-card-border hover:bg-theme-border/10'
+                            title={capDisabled ? 'Only a Super User, Centre Head, or Advisor can grant this capability.' : cap.description}
+                            className={`flex items-start gap-2 p-2.5 rounded-xl border transition-all ${
+                              capDisabled
+                                ? 'opacity-50 cursor-not-allowed bg-theme-background/10 border-theme-card-border'
+                                : capabilities.includes(cap.key)
+                                ? 'bg-accent/10 border-accent/30 cursor-pointer'
+                                : 'bg-theme-background/20 border-theme-card-border hover:bg-theme-border/10 cursor-pointer'
                             }`}
                           >
                             <input
                               type="checkbox"
+                              disabled={capDisabled}
                               checked={capabilities.includes(cap.key)}
-                              onChange={() => toggleCapability(cap.key)}
+                              onChange={() => !capDisabled && toggleCapability(cap.key)}
                               className="accent-accent mt-0.5"
                             />
                             <span className="font-medium text-theme-text-primary leading-tight">{cap.label}</span>
                           </label>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   ))}
@@ -921,26 +991,31 @@ export default function GroupPoliciesPage() {
                   </div>
                   {MODULE_CATALOG.map((mod, i) => {
                     const grant = moduleAccess[mod.key] || {};
+                    const isPrivMod = PRIVILEGED_ESCALATION_MODULES.includes(mod.key);
+                    const modDisabled = isPrivMod && !canAssignPrivileged;
                     return (
                       <div
                         key={mod.key}
-                        title={mod.ownershipNote}
-                        className={`grid grid-cols-[1fr_auto_auto] sm:grid-cols-[1fr_140px_140px] items-center gap-2 px-3 py-2 ${i % 2 === 1 ? 'bg-theme-background/10' : ''}`}
+                        title={modDisabled ? 'Only a Super User, Centre Head, or Advisor can configure this module.' : mod.ownershipNote}
+                        className={`grid grid-cols-[1fr_auto_auto] sm:grid-cols-[1fr_140px_140px] items-center gap-2 px-3 py-2 ${i % 2 === 1 ? 'bg-theme-background/10' : ''} ${modDisabled ? 'opacity-50' : ''}`}
                       >
                         <span className="font-medium text-theme-text-primary truncate">{mod.label}</span>
                         <select
+                          disabled={modDisabled}
                           value={grant.view || ''}
-                          onChange={(e) => setModuleViewOverride(mod.key, e.target.value as 'OWN' | 'ALL' | '')}
-                          className="px-2 py-1.5 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary text-[11px] focus:outline-none focus:border-accent cursor-pointer"
+                          onChange={(e) => setModuleViewOverride(mod.key, e.target.value as 'OWN' | 'ALL' | 'NONE' | '')}
+                          className="px-2 py-1.5 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary text-[11px] focus:outline-none focus:border-accent cursor-pointer disabled:cursor-not-allowed"
                         >
                           <option value="">Inherit</option>
                           <option value="OWN">Own Only</option>
                           <option value="ALL">All</option>
+                          <option value="NONE">None (Block)</option>
                         </select>
                         <select
+                          disabled={modDisabled}
                           value={grant.edit || ''}
                           onChange={(e) => setModuleEditOverride(mod.key, e.target.value as 'OWN' | 'ALL' | 'NONE' | '')}
-                          className="px-2 py-1.5 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary text-[11px] focus:outline-none focus:border-accent cursor-pointer"
+                          className="px-2 py-1.5 bg-theme-background/30 border border-theme-card-border rounded-lg text-theme-text-primary text-[11px] focus:outline-none focus:border-accent cursor-pointer disabled:cursor-not-allowed"
                         >
                           <option value="">Inherit</option>
                           <option value="OWN">Own Only</option>
@@ -1037,14 +1112,25 @@ export default function GroupPoliciesPage() {
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block text-[11px] font-medium text-theme-text-secondary">By Designation (role contains)</label>
+                  <label className="block text-[11px] font-medium text-theme-text-secondary">By Designation</label>
                   <input
                     type="text"
                     value={targetDesignationKeyword}
                     onChange={(e) => setTargetDesignationKeyword(e.target.value)}
-                    placeholder="e.g. Head, Logistics, Coordinator"
+                    placeholder="e.g. Head, Logistics, President"
                     className="w-full px-4 py-2.5 bg-theme-background/30 border border-theme-card-border rounded-xl text-theme-text-primary focus:outline-none focus:border-accent"
                   />
+                  {targetDesignationKeyword.trim() && (
+                    <label className="flex items-center gap-2 text-[11px] text-theme-text-secondary cursor-pointer pt-0.5">
+                      <input
+                        type="checkbox"
+                        checked={targetDesignationExact}
+                        onChange={(e) => setTargetDesignationExact(e.target.checked)}
+                        className="accent-accent"
+                      />
+                      Exact job title match (e.g. &quot;President&quot; will not match &quot;Vice President&quot;)
+                    </label>
+                  )}
                 </div>
 
                 <div className="space-y-1.5" ref={memberDropdownRef}>
@@ -1234,7 +1320,7 @@ export default function GroupPoliciesPage() {
                   className="w-full px-4 py-2.5 bg-theme-background/30 border border-theme-card-border rounded-xl text-theme-text-primary focus:outline-none focus:border-accent"
                 />
                 <p className="text-[11px] text-theme-text-secondary">
-                  Once this date passes, the policy stops granting anything automatically — no need to come back and disable it. The record itself stays, so it's easy to see it expired and re-enable it later with a new date.
+                  Expires at midnight India time (23:59:59 IST, UTC+05:30) on the chosen date. Once this date passes, the policy stops granting anything automatically — the record stays so you can re-enable it later with a new date.
                 </p>
               </div>
 

@@ -38,3 +38,52 @@ export function effectiveCardDesignation(member: any): string {
   }
   return member?.role || '';
 }
+
+/**
+ * Returns true if the target tier/role represents Centre Head or Advisor level.
+ * Used to warn before granting high-privilege roles and to enforce who can assign them.
+ * Super User identity matching (isKayomarzIdentity) is untouched.
+ */
+export function isTargetHighPrivilegeRole(targetTier?: number, targetRole?: string): boolean {
+  if (typeof targetTier === 'number' && targetTier <= 2) return true;
+  const r = (targetRole || '').toLowerCase();
+  if (!r || r.includes('chief advisor')) return false;
+  return r.includes('centre head') || r.includes('center head') || /\badvisor\b/i.test(r);
+}
+
+/**
+ * Checks whether a non-Super-User is attempting to grant Super User level.
+ */
+export function isTargetSuperUserLevel(targetTier?: number, targetRole?: string): boolean {
+  if (targetTier === 1) return true;
+  const r = (targetRole || '').toLowerCase();
+  return r.includes('super user') || r.includes('superuser');
+}
+
+/**
+ * Self-edit lock for privileged fields: anyone whose directory editing comes
+ * from a Group Policy (not a built-in admin) cannot change their own title,
+ * tier, division, or department.
+ */
+export function isSelfEscalationAttempt(
+  actor: { id?: string; email?: string; tier?: number } | null | undefined,
+  target: { id?: string; email?: string } | null | undefined,
+  updates: Record<string, any>,
+  isBuiltInDirectoryAdmin: boolean
+): { blocked: boolean; reason?: string } {
+  if (!actor || !target || actor.tier === 1 || isBuiltInDirectoryAdmin) {
+    return { blocked: false };
+  }
+  const sameId = !!(actor.id && target.id && actor.id === target.id);
+  const sameEmail = !!(actor.email && target.email && actor.email.toLowerCase() === target.email.toLowerCase());
+  if (!sameId && !sameEmail) return { blocked: false };
+
+  const lockedFields = ['role', 'tier', 'division', 'department'];
+  if (lockedFields.some((f) => f in updates && updates[f] !== undefined)) {
+    return {
+      blocked: true,
+      reason: 'Security warning: members with Group Policy directory access cannot change their own title or access level.',
+    };
+  }
+  return { blocked: false };
+}

@@ -6,6 +6,21 @@ import { getAccessLevelSettingsServer, canCreateForms, canDeleteForms, seesOnlyO
 import { fanOutAutoApproval, cascadeCloseAutoApprovals, deleteLinkedApprovalRequests, resolveCustomApprovalPanel, resolveTraineeFormPanel } from '@/lib/approval-sync';
 import { apiError } from '@/lib/api-error';
 
+const CLEARABLE_FORM_KEYS = [
+  'headerText', 'headerImageUrl', 'headerPosX', 'headerPosY', 'headerZoom', 'headerHeight',
+  'backgroundImageUrl', 'backgroundBlur', 'backgroundDim', 'eventId', 'eventName', 'closeAt',
+];
+
+function applyClearableFormFields(base: Record<string, any>, incoming: Record<string, any>) {
+  const merged = { ...base, ...incoming };
+  for (const k of CLEARABLE_FORM_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(incoming, k) && (incoming[k] === null || incoming[k] === '')) {
+      delete merged[k];
+    }
+  }
+  return merged;
+}
+
 const PENDING_APPROVAL_MESSAGE: Record<string, string> = {
   pending_create: 'This form needs sign-off from the Centre Head or designated approver before its public link goes live.',
   pending_edit: 'An edit to this form needs sign-off from the Centre Head or designated approver.',
@@ -32,30 +47,61 @@ export async function PATCH(
     if (storedForm && seesOnlyOwnForms(actor, settings) && !isOwnForm(storedForm, actor)) throw new ForbiddenError();
     if (storedForm?.createdById) { updates.createdById = storedForm.createdById; updates.createdByDivision = storedForm.createdByDivision; }
     if (!storedForm) { updates.createdById = actor.id; updates.createdByDivision = actor.division; }
-    if (classifyApprovalUpdate(storedForm, updates) === 'decision') {
+    const isDecision = classifyApprovalUpdate(storedForm, updates) === 'decision';
+    let approveDelete = false;
+    if (isDecision) {
       // A Training Associate's form is also decided by the GG Campus Events Head (besides Centre Head / Advisor / Super User).
       if (!(await canDecidePending(storedForm, actor, (u) => storedForm?.createdByDivision === 'Training Associate' && isEventsHeadGgCampus(u)))) {
         throw new ForbiddenError('You are not authorized to decide this form — it needs sign-off from the designated approver.');
+      }
+      if (updates.approvalStatus === 'approved' && storedForm?.approvalStatus === 'pending_delete') {
+        approveDelete = true;
+      } else if (updates.approvalStatus === 'approved' && storedForm?.approvalStatus === 'pending_edit' && storedForm?.pendingChange) {
+        // Apply the held pendingChange onto the form when approved.
+        Object.assign(updates, storedForm.pendingChange);
+        updates.pendingChange = null;
+      } else if (updates.approvalStatus === 'rejected' && (storedForm?.approvalStatus === 'pending_edit' || storedForm?.approvalStatus === 'pending_delete')) {
+        updates.approvalStatus = 'approved';
+        updates.pendingChange = null;
       }
     } else {
       const gate = await gateFormAction(actor, 'EDIT');
       const isPendingRequest = updates.approvalStatus === 'pending_edit' || updates.approvalStatus === 'pending_delete' || updates.approvalStatus === 'pending_create';
       if (!gate.allowed && !(isPendingRequest && canCreateForms(actor, settings))) throw new ForbiddenError();
       const editKeys = formEditKeys(updates);
-      if (editKeys.length > 0 && storedForm && gate.requiresApproval && !PENDING_STATES.has(storedForm.approvalStatus)) {
+      // Do not overwrite a pending_delete request into a pending_edit!
+      if (editKeys.length > 0 && storedForm && gate.requiresApproval && !PENDING_STATES.has(storedForm.approvalStatus) && updates.approvalStatus !== 'pending_delete') {
         holdEditForApproval(storedForm, updates, editKeys, gate, actor);
       }
     }
+
+    if (approveDelete) {
+      let deletedSlug: string | undefined;
+      await mutateCollection('forms', (current) => {
+        const target = current.find((f: any) => f.id === id);
+        deletedSlug = target?.slug;
+        return current.filter((f: any) => f.id !== id);
+      });
+      await cascadeCloseAutoApprovals('form', id, 'approved', actor.name);
+      await deleteLinkedApprovalRequests('form', id);
+      await mutateCollection('submissions', (current) =>
+        current.filter((s: any) => s.formId !== id && s.slug !== deletedSlug)
+      );
+      return NextResponse.json({ success: true, deleted: true, id });
+    }
+
     // Upsert: if this id isn't in the server's collection yet (e.g. client-bundled
     // sample/seed data never POSTed), create it instead of 404ing and silently
     // dropping the edit.
     let previous: any = null;
     const updated = await mutateCollection('forms', (current) => {
       const idx = current.findIndex((item: any) => item.id === id);
-      if (idx === -1) return [...current, { id, ...updates }];
+      if (idx === -1) return [...current, applyClearableFormFields({ id }, updates)];
       previous = current[idx];
       const next = [...current];
-      next[idx] = { ...next[idx], ...updates };
+      const merged = applyClearableFormFields(next[idx], updates);
+      if (updates.pendingChange === null) delete merged.pendingChange;
+      next[idx] = merged;
       return next;
     });
     const result = updated.find((f: any) => f.id === id);

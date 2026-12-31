@@ -26,8 +26,8 @@ export async function POST(
     const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
     const actorName = typeof body.actorName === 'string' && body.actorName.trim() ? body.actorName.trim() : 'Super User';
 
-    if (newPassword.length < 4) {
-      return NextResponse.json({ error: 'New password must be at least 4 characters long.' }, { status: 400 });
+    if (newPassword.length < 8) {
+      return NextResponse.json({ error: 'New password must be at least 8 characters long.' }, { status: 400 });
     }
 
     let memberFound = false;

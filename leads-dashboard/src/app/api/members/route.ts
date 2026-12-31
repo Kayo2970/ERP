@@ -2,7 +2,8 @@ import { NextResponse } from 'next/server';
 import { readCollection, mutateCollection } from '@/lib/server-db';
 import { createActivationTokenAndSendEmail } from '@/lib/account-activation';
 import { requireSession } from '@/lib/session';
-import { getAccessLevelSettingsServer, canAddMember, isSuperUser, isCentreHead } from '@/lib/permissions-server';
+import { getAccessLevelSettingsServer, canAddMember, canAddMemberWithLevel, isSuperUser, isCentreHead } from '@/lib/permissions-server';
+import { isTargetSuperUserLevel } from '@/lib/member-guard';
 import { parseJsonBody, MemberWriteSchema } from '@/lib/validation';
 import { apiError } from '@/lib/api-error';
 
@@ -34,6 +35,13 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "You don't have permission to add members." }, { status: 403 });
     }
     const member = await parseJsonBody(request, MemberCreateSchema);
+    const levelCheck = canAddMemberWithLevel(actor, settings, member.division, member.tier, member.role);
+    if (!levelCheck.allowed) {
+      return NextResponse.json({ error: levelCheck.reason || 'You do not have permission to add a member at this level.' }, { status: 403 });
+    }
+    if (isTargetSuperUserLevel(member.tier, member.role) && !isSuperUser(actor)) {
+      return NextResponse.json({ error: 'Only a Super User can grant Super User level.' }, { status: 403 });
+    }
     const newMemberPayload: any = {
       ...member,
       mustSetupPassword: true,

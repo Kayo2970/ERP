@@ -4,6 +4,7 @@ import { saveBase64File } from '@/lib/file-storage';
 import { fanOutAutoApproval } from '@/lib/approval-sync';
 import { requireSession } from '@/lib/session';
 import { apiError } from '@/lib/api-error';
+import { getDefaultProofreaders, normalizeDesignRecord, isSocialMediaDesign, isDesignProofreadApproved } from '@/lib/design-workflow';
 
 export const maxDuration = 60; // 60s execution limit for large uploads (up to 25 MB)
 
@@ -12,8 +13,12 @@ const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
 export async function GET(request: Request) {
   try {
     await requireSession(request);
-    const items = await readCollection('designs');
-    return NextResponse.json(items);
+    const [items, tasks] = await Promise.all([
+      readCollection<any>('designs'),
+      readCollection<any>('tasks').catch(() => [] as any[]),
+    ]);
+    const normalized = (items || []).map((d: any) => normalizeDesignRecord(d, tasks));
+    return NextResponse.json(normalized);
   } catch (err: any) {
     return apiError(err, 'designs-api-get', 500);
   }
@@ -40,13 +45,64 @@ export async function POST(request: Request) {
     const expiresAt = item.expiresAt || new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString();
     const id = item.id || 'des_' + Date.now();
 
-    const newDesign = {
-      ...item,
-      id,
-      submittedAt,
-      expiresAt,
-      isExpired: false,
-    };
+    // Resolve assigned faculty proofreaders from the submission.
+    // If nobody is picked, default to Centre Head and Advisor (both, never just the first faculty member).
+    const allMembers = await readCollection<any>('members').catch(() => [] as any[]);
+    let selectedFaculty: { id: string; name: string; email: string; role?: string }[] = [];
+    if (Array.isArray(item.assignedProofreaders) && item.assignedProofreaders.length > 0) {
+      selectedFaculty = item.assignedProofreaders.filter((f: any) => f && f.email);
+    } else if (Array.isArray(item.assignedProofreaderIds) && item.assignedProofreaderIds.length > 0) {
+      selectedFaculty = item.assignedProofreaderIds
+        .map((pid: string) => allMembers.find((m: any) => m.id === pid))
+        .filter((m: any): m is any => Boolean(m && m.email))
+        .map((m: any) => ({ id: m.id, name: m.name, email: m.email, role: m.role }));
+    } else if (item.assignedProofreaderEmail) {
+      selectedFaculty = [{
+        id: item.assignedProofreaderId || item.assignedProofreaderEmail,
+        name: item.assignedProofreaderName || 'Faculty Proofreader',
+        email: item.assignedProofreaderEmail,
+      }];
+    }
+
+    if (selectedFaculty.length === 0) {
+      selectedFaculty = getDefaultProofreaders(allMembers)
+        .filter((m: any) => Boolean(m?.email))
+        .map((m: any) => ({ id: m.id, name: m.name, email: m.email, role: m.role }));
+    }
+
+    const tasks = await readCollection<any>('tasks').catch(() => [] as any[]);
+    const primaryReviewer = selectedFaculty[0];
+    const proofreaderNames = selectedFaculty.map((f) => f.name).filter(Boolean).join(', ');
+
+    const newDesign: any = normalizeDesignRecord(
+      {
+        ...item,
+        id,
+        submittedAt,
+        expiresAt,
+        isExpired: false,
+        proofreadRequested: item.proofreadRequested ?? true,
+        ...(selectedFaculty.length > 0
+          ? {
+              assignedProofreaders: selectedFaculty,
+              assignedProofreaderIds: selectedFaculty.map((f) => f.id),
+              assignedProofreaderId: item.assignedProofreaderId || primaryReviewer?.id,
+              assignedProofreaderName: item.assignedProofreaderName || proofreaderNames || primaryReviewer?.name,
+              assignedProofreaderEmail: item.assignedProofreaderEmail || primaryReviewer?.email,
+              review: item.review || {
+                proofreaderId: primaryReviewer?.id || 'reviewer',
+                proofreaderName: proofreaderNames || primaryReviewer?.name || 'Faculty Proofreader',
+                status: 'Pending Proofread',
+              },
+            }
+          : {}),
+      },
+      tasks
+    );
+
+    if (!isSocialMediaDesign(newDesign, tasks) && isDesignProofreadApproved(newDesign)) {
+      newDesign.workflowStage = 'completed';
+    }
 
     // Persist the uploaded asset as a real file on disk under data/uploads/ instead
     // of keeping its full base64 payload inline in designs.json.
@@ -67,24 +123,6 @@ export async function POST(request: Request) {
     });
 
     const created = updated.find((d: any) => d.id === newDesign.id);
-
-    // Resolve assigned faculty proofreaders from the submission
-    let selectedFaculty: { id: string; name: string; email: string; role?: string }[] = [];
-    if (Array.isArray(created.assignedProofreaders) && created.assignedProofreaders.length > 0) {
-      selectedFaculty = created.assignedProofreaders;
-    } else if (Array.isArray(created.assignedProofreaderIds) && created.assignedProofreaderIds.length > 0) {
-      const allMembers = await readCollection<any>('members');
-      selectedFaculty = created.assignedProofreaderIds
-        .map((id: string) => allMembers.find((m: any) => m.id === id))
-        .filter((m: any): m is any => Boolean(m && m.email))
-        .map((m: any) => ({ id: m.id, name: m.name, email: m.email, role: m.role }));
-    } else if (created.assignedProofreaderEmail) {
-      selectedFaculty = [{
-        id: created.assignedProofreaderId || created.assignedProofreaderEmail,
-        name: created.assignedProofreaderName || 'Faculty Proofreader',
-        email: created.assignedProofreaderEmail,
-      }];
-    }
 
     // Fan-out approval request to the Approvals inbox of the selected faculty proofreaders
     if (created && selectedFaculty.length > 0) {

@@ -1,14 +1,18 @@
 import { NextResponse } from 'next/server';
 import { restoreEncryptedBackup } from '@/lib/backup';
 import { requireSession } from '@/lib/session';
-import { canManageBackup } from '@/lib/permissions-server';
+import { getAccessLevelSettingsServer, canManageBackup, canGrantPrivilegedAccess } from '@/lib/permissions-server';
 import { apiError } from '@/lib/api-error';
 
 export async function POST(request: Request) {
   try {
     const actor = await requireSession(request);
-    if (!canManageBackup(actor)) {
-      return NextResponse.json({ error: 'You do not have permission to restore backups.' }, { status: 403 });
+    const settings = await getAccessLevelSettingsServer();
+    if (!canManageBackup(actor) || !canGrantPrivilegedAccess(actor, settings)) {
+      return NextResponse.json(
+        { error: 'Only a Super User, Centre Head, or Advisor with backup permission can restore backups.' },
+        { status: 403 }
+      );
     }
     const formData = await request.formData();
     const passphrase = formData.get('passphrase');

@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
-import { dispatchEmail, SendEmailPayload } from '@/lib/email-service';
+import { dispatchEmail, dispatchEmailBatch, SendEmailPayload } from '@/lib/email-service';
 import { readCollection } from '@/lib/server-db';
 import { Member, EventPassItem } from '@/lib/local-data';
 import { buildPassImageAttachment } from '@/lib/pass-email-send';
 import { requireSession } from '@/lib/session';
+import { getAccessLevelSettingsServer, canSendCentreMail } from '@/lib/permissions-server';
 import { apiError } from '@/lib/api-error';
 import { gateEventPassAction } from '@/lib/approval-gate';
 import { submitPassApproval } from '@/lib/event-pass-approvals';
@@ -95,6 +96,84 @@ export async function POST(request: Request) {
 
     const attachments = decodeAttachments(rawAttachments) || [];
 
+    // Centre mailbox lock: only authorized senders may send centre mail, preserving event passes, certificates, and termination notices.
+    const isEventPass = (typeof passSerial === 'string' && Boolean(passSerial)) || category === 'EVENT_PASS' || category === 'EVENT_INVITATION';
+    const isCertificate = category === 'CERTIFICATE';
+    const isTerminationNotice =
+      body.purpose === 'termination_notice' ||
+      (category === 'SYSTEM_NOTIFICATION' && typeof subject === 'string' && subject.startsWith('Notice: Termination from LEADS'));
+    const mailPurpose = isEventPass
+      ? 'event_pass'
+      : isCertificate
+        ? 'certificate'
+        : isTerminationNotice
+          ? 'termination_notice'
+          : 'general';
+
+    const permSettings = await getAccessLevelSettingsServer();
+    if (!canSendCentreMail(sessionUser, permSettings, { purpose: mailPurpose })) {
+      return NextResponse.json(
+        { error: 'Only Centre Head, Advisor, Super User, or members granted Email Management access can send centre mail.' },
+        { status: 403 }
+      );
+    }
+
+    // 0. Batch mail-merge dispatch: stores shared attachments once & queues all recipients in one write.
+    if (scope === 'BATCH' && Array.isArray(body.recipients) && body.recipients.length > 0) {
+      const sharedAttachments = decodeAttachments(body.sharedAttachments) || attachments;
+      const requestedGapMs = Number(body.gapMs);
+      const gapMs = body.recipients.length > 1
+        ? Math.max(2000, Number.isFinite(requestedGapMs) ? Math.round(requestedGapMs) : 2000)
+        : 0;
+      const payloads: SendEmailPayload[] = [];
+      for (const r of body.recipients) {
+        if (!r || typeof r !== 'object') continue;
+        const rTo = typeof r.to === 'string' ? r.to.trim() : typeof r.recipientEmail === 'string' ? r.recipientEmail.trim() : '';
+        const rSubject = typeof r.subject === 'string' ? r.subject : subject;
+        const rBodyHtml = typeof r.bodyHtml === 'string' ? r.bodyHtml : bodyHtml;
+        const rText =
+          (typeof r.bodyText === 'string' && r.bodyText) ||
+          (bodyIsHtmlFlag && typeof rBodyHtml === 'string' ? htmlToPlainText(rBodyHtml) : '') ||
+          bodyText ||
+          rawBody ||
+          content ||
+          '';
+        if (!rTo || !rSubject || !rText) continue;
+        const rSendAt = typeof r.sendAt === 'string' && !Number.isNaN(Date.parse(r.sendAt)) ? r.sendAt.trim() : sendAtIso;
+        const rAttachments = decodeAttachments(r.attachments);
+        payloads.push({
+          to: rTo,
+          subject: rSubject,
+          bodyText: rText,
+          ...(rBodyHtml ? { bodyHtml: rBodyHtml } : {}),
+          badgeText: typeof r.badgeText === 'string' ? r.badgeText : badgeText,
+          badgeColor: typeof r.badgeColor === 'string' ? r.badgeColor : badgeColor,
+          category: r.category || category || 'GUEST_INVITE',
+          ...(rAttachments && rAttachments.length > 0 ? { attachments: rAttachments } : {}),
+          background,
+          ...(bodyIsHtmlFlag ? { bodyIsHtml: true } : {}),
+          ...(rSendAt ? { sendAt: rSendAt } : {}),
+          ...(unsubscribeFooterFlag !== undefined ? { unsubscribeFooter: unsubscribeFooterFlag } : {}),
+          ...(themeIdClean ? { themeId: themeIdClean } : {}),
+          ...(themeOverridesClean ? { themeOverrides: themeOverridesClean } : {}),
+          ...(batchNameClean ? { batchName: batchNameClean } : {}),
+          ...(isGreetingCardFlag ? { isGreetingCard: true } : {}),
+          ...(hideHeaderFlag ? { hideHeader: true } : {}),
+          ...(hideFooterFlag ? { hideFooter: true } : {}),
+          ...(gapMs > 0 ? { gapMs } : {}),
+        });
+      }
+      if (payloads.length === 0) {
+        return NextResponse.json({ error: 'No valid recipients provided in batch.' }, { status: 400 });
+      }
+      const dispatched = await dispatchEmailBatch(payloads, {
+        sharedAttachments: sharedAttachments.length > 0 ? sharedAttachments : undefined,
+        gapMs,
+        sendAt: sendAtIso,
+      });
+      return NextResponse.json({ count: dispatched.length, dispatched });
+    }
+
     // Event pass emails are an Event Passes action: policy-gated, and held for approval when the policy says so.
     if (typeof passSerial === 'string' && passSerial) {
       const gate = await gateEventPassAction(sessionUser, 'dispatch');
@@ -179,30 +258,35 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'No members found matching the selected target scope' }, { status: 404 });
     }
 
-    const dispatchedLogs = [];
-    for (const email of recipientEmails) {
-      const log = await dispatchEmail({
-        to: email,
-        subject: finalSubject,
-        bodyText: textContent,
-        bodyHtml,
-        badgeText,
-        badgeColor,
-        category: category || 'ANNOUNCEMENT',
-        attachments: attachments.length > 0 ? attachments : undefined,
-        background,
-        ...(bodyIsHtmlFlag ? { bodyIsHtml: true } : {}),
-        ...(sendAtIso ? { sendAt: sendAtIso } : {}),
-        ...(unsubscribeFooterFlag !== undefined ? { unsubscribeFooter: unsubscribeFooterFlag } : {}),
-        ...(themeIdClean ? { themeId: themeIdClean } : {}),
-        ...(themeOverridesClean ? { themeOverrides: themeOverridesClean } : {}),
-        ...(batchNameClean ? { batchName: batchNameClean } : {}),
-        ...(isGreetingCardFlag ? { isGreetingCard: true } : {}),
-        ...(hideHeaderFlag ? { hideHeader: true } : {}),
-        ...(hideFooterFlag ? { hideFooter: true } : {}),
-      });
-      dispatchedLogs.push(log);
-    }
+    const requestedGapMs = Number(body.gapMs);
+    const gapMs = recipientEmails.length > 1
+      ? Math.max(2000, Number.isFinite(requestedGapMs) ? Math.round(requestedGapMs) : 2000)
+      : 0;
+    const payloads: SendEmailPayload[] = recipientEmails.map((email) => ({
+      to: email,
+      subject: finalSubject,
+      bodyText: textContent,
+      bodyHtml,
+      badgeText,
+      badgeColor,
+      category: category || 'ANNOUNCEMENT',
+      background,
+      ...(bodyIsHtmlFlag ? { bodyIsHtml: true } : {}),
+      ...(sendAtIso ? { sendAt: sendAtIso } : {}),
+      ...(unsubscribeFooterFlag !== undefined ? { unsubscribeFooter: unsubscribeFooterFlag } : {}),
+      ...(themeIdClean ? { themeId: themeIdClean } : {}),
+      ...(themeOverridesClean ? { themeOverrides: themeOverridesClean } : {}),
+      ...(batchNameClean ? { batchName: batchNameClean } : {}),
+      ...(isGreetingCardFlag ? { isGreetingCard: true } : {}),
+      ...(hideHeaderFlag ? { hideHeader: true } : {}),
+      ...(hideFooterFlag ? { hideFooter: true } : {}),
+      ...(gapMs > 0 ? { gapMs } : {}),
+    }));
+    const dispatchedLogs = await dispatchEmailBatch(payloads, {
+      sharedAttachments: attachments.length > 0 ? attachments : undefined,
+      gapMs,
+      sendAt: sendAtIso,
+    });
 
     return NextResponse.json({ count: dispatchedLogs.length, dispatched: dispatchedLogs });
   } catch (err: any) {

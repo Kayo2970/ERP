@@ -7,6 +7,21 @@ import { fanOutAutoApproval, resolveCustomApprovalPanel, resolveTraineeFormPanel
 import { apiError } from '@/lib/api-error';
 import { gateFormAction, formEditKeys, holdEditForApproval, stampPendingCreate, isPendingState } from '@/lib/approval-gate';
 
+const CLEARABLE_FORM_KEYS = [
+  'headerText', 'headerImageUrl', 'headerPosX', 'headerPosY', 'headerZoom', 'headerHeight',
+  'backgroundImageUrl', 'backgroundBlur', 'backgroundDim', 'eventId', 'eventName', 'closeAt',
+];
+
+function applyClearableFormFields(base: Record<string, any>, incoming: Record<string, any>) {
+  const merged = { ...base, ...incoming };
+  for (const k of CLEARABLE_FORM_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(incoming, k) && (incoming[k] === null || incoming[k] === '')) {
+      delete merged[k];
+    }
+  }
+  return merged;
+}
+
 const PENDING_APPROVAL_MESSAGE: Record<string, string> = {
   pending_create: 'This form needs sign-off from the Centre Head or designated approver before its public link goes live.',
   pending_edit: 'An edit to this form needs sign-off from the Centre Head or designated approver.',
@@ -60,8 +75,8 @@ export async function POST(request: Request) {
         throw new Error(`A form with slug "${item.slug}" already exists`);
       }
       const at = current.findIndex((f: any) => f.id === item.id);
-      if (at >= 0) { const copy = [...current]; copy[at] = item; return copy; }
-      return [item, ...current];
+      if (at >= 0) { const copy = [...current]; copy[at] = applyClearableFormFields(copy[at], item); return copy; }
+      return [applyClearableFormFields({}, item), ...current];
     });
     const created = updated.find((f: any) => f.id === item.id);
 

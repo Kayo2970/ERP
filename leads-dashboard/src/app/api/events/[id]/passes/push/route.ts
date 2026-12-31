@@ -4,6 +4,8 @@ import { updateEventPassPushNotification } from '@/lib/wallet/walletwallet-clien
 import { readCollection, mutateCollection } from '@/lib/server-db';
 import { EventPassItem } from '@/lib/local-data';
 import { requireSession } from '@/lib/session';
+import { getAccessLevelSettingsServer } from '@/lib/permissions-server';
+import { canMessageWalletPasses } from '@/lib/event-pass-permissions';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,7 +14,14 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await requireSession(request);
+    const sessionUser = await requireSession(request);
+    const settings = await getAccessLevelSettingsServer();
+    if (!canMessageWalletPasses(sessionUser, settings)) {
+      return NextResponse.json(
+        { error: "You don't have permission to message guests' wallet passes." },
+        { status: 403 }
+      );
+    }
     const { id: eventId } = await params;
     const body = await request.json();
     const { message, passIds, guestCategory, targetType } = body;

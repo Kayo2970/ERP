@@ -3,7 +3,7 @@ import { readCollection, mutateCollection } from '@/lib/server-db';
 import { dispatchAnnouncementEmails } from '@/lib/announcement-email';
 import { fanOutAutoApproval } from '@/lib/approval-sync';
 import { requireSession, ForbiddenError } from '@/lib/session';
-import { getAccessLevelSettingsServer, canCreateAnnouncement } from '@/lib/permissions-server';
+import { getAccessLevelSettingsServer, canCreateAnnouncement, canApproveAnnouncement } from '@/lib/permissions-server';
 import { apiError } from '@/lib/api-error';
 
 export async function GET(request: Request) {
@@ -21,7 +21,23 @@ export async function POST(request: Request) {
     const actor = await requireSession(request);
     const settings = await getAccessLevelSettingsServer();
     if (!canCreateAnnouncement(actor, settings)) throw new ForbiddenError();
-    const item = await request.json();
+    const rawItem = await request.json();
+    // Server always owns announcement approval status — ignore client-supplied status/approval fields.
+    const serverStatus = canApproveAnnouncement(actor, settings) ? 'Approved' : 'Pending Approval';
+    const item = {
+      ...rawItem,
+      authorId: actor.id || rawItem.authorId || '',
+      authorEmail: actor.email || rawItem.authorEmail,
+      authorName: rawItem.authorName || actor.name || 'A member',
+      status: serverStatus,
+      ...(Array.isArray(rawItem.recipientIds) ? { recipientIds: rawItem.recipientIds.filter((id: unknown) => typeof id === 'string') } : {}),
+    };
+    delete (item as any).approvedBy;
+    delete (item as any).approvedAt;
+    delete (item as any).rejectedBy;
+    delete (item as any).rejectedAt;
+    delete (item as any).emailSent;
+
     const updated = await mutateCollection('announcements', (current) => [item, ...current]);
     const created = updated.find((a: any) => a.id === item.id);
 

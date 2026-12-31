@@ -1,11 +1,11 @@
 import { NextResponse } from 'next/server';
-import { mutateCollection } from '@/lib/server-db';
+import { mutateCollection, readCollection } from '@/lib/server-db';
 import { purgeMemberArtifacts } from '@/lib/cascade-delete';
 import { deleteStoredFile, saveBase64File } from '@/lib/file-storage';
 import { requireSession } from '@/lib/session';
-import { getAccessLevelSettingsServer, canEditDirectory, canTerminateMember, isSuperUser, isCentreHead } from '@/lib/permissions-server';
+import { getAccessLevelSettingsServer, canEditDirectory, canTerminateMember, canAddMemberWithLevel, isSelfTitleOrLevelEditBlocked, isSuperUser, isCentreHead, isAdvisor } from '@/lib/permissions-server';
 import { invalidateAllSessionsForMember } from '@/lib/session';
-import { isKayomarzIdentity, countActiveSuperUsersServer, PRIVILEGED_FIELDS } from '@/lib/member-guard';
+import { isKayomarzIdentity, countActiveSuperUsersServer, isTargetSuperUserLevel, isTargetHighPrivilegeRole, isSelfEscalationAttempt, PRIVILEGED_FIELDS } from '@/lib/member-guard';
 import { parseJsonBody, MemberWriteSchema } from '@/lib/validation';
 import { apiError } from '@/lib/api-error';
 
@@ -63,6 +63,33 @@ export async function PATCH(
 
     const isSelf = actor.id === id;
     const hasDirectoryEdit = canEditDirectory(actor, settings);
+    const isBuiltInAdmin = isSuperUser(actor) || isCentreHead(actor, settings) || isAdvisor(actor);
+
+    const existingMembers = await readCollection<any>('members');
+    const existingMember = existingMembers.find((m: any) => m.id === id);
+
+    // Strip unchanged privileged fields on self-profile saves so members editing
+    // their own name, bank details, or birth date aren't falsely blocked when a
+    // client sends back untouched fields.
+    if (existingMember && isSelf && !hasDirectoryEdit) {
+      for (const f of PRIVILEGED_FIELDS) {
+        if (f in updates && updates[f] === existingMember[f]) {
+          delete updates[f];
+        }
+      }
+    }
+
+    if (existingMember) {
+      const selfPolicyBlock = isSelfTitleOrLevelEditBlocked(actor, settings, existingMember, updates);
+      if (selfPolicyBlock.blocked) {
+        return NextResponse.json({ error: selfPolicyBlock.reason }, { status: 403 });
+      }
+      const selfEscalation = isSelfEscalationAttempt(actor, existingMember, updates, isBuiltInAdmin);
+      if (selfEscalation.blocked) {
+        return NextResponse.json({ error: selfEscalation.reason }, { status: 403 });
+      }
+    }
+
     const touchesPrivilegedField = PRIVILEGED_FIELDS.some(f => f in updates);
 
     if (touchesPrivilegedField && !hasDirectoryEdit) {
@@ -73,6 +100,67 @@ export async function PATCH(
     }
     if ('status' in updates && updates.status === 'Terminated' && !canTerminateMember(actor, settings)) {
       return NextResponse.json({ error: "You don't have permission to terminate members." }, { status: 403 });
+    }
+
+    // Only Super Users may grant or revoke Super User level.
+    const nextTier = 'tier' in updates ? updates.tier : existingMember?.tier;
+    const nextRole = 'role' in updates ? updates.role : existingMember?.role;
+    const grantsSuperUser =
+      ('tier' in updates && updates.tier === 1 && existingMember?.tier !== 1) ||
+      ('role' in updates && isTargetSuperUserLevel(undefined, updates.role) && !isTargetSuperUserLevel(undefined, existingMember?.role));
+    if (grantsSuperUser && !isSuperUser(actor)) {
+      return NextResponse.json({ error: 'Only a Super User can grant Super User level.' }, { status: 403 });
+    }
+    const demotesSuperUser =
+      existingMember &&
+      (existingMember.tier === 1 || isTargetSuperUserLevel(undefined, existingMember.role)) &&
+      (('tier' in updates && typeof updates.tier === 'number' && updates.tier !== 1) ||
+        ('role' in updates && !isTargetSuperUserLevel(undefined, updates.role) && existingMember.tier !== 1));
+    if (demotesSuperUser && !isSuperUser(actor)) {
+      return NextResponse.json({ error: 'Only a Super User can demote another Super User.' }, { status: 403 });
+    }
+    // Check Centre Head / Advisor level assignment permission for non-built-in editors.
+    if (
+      ('tier' in updates || 'role' in updates || 'division' in updates) &&
+      !isBuiltInAdmin &&
+      (isTargetHighPrivilegeRole(nextTier, nextRole) || !canAddMemberWithLevel(actor, settings, updates.division ?? existingMember?.division, nextTier, nextRole).allowed)
+    ) {
+      return NextResponse.json({ error: 'Only a Super User, Centre Head, or Advisor can assign Centre Head or Advisor level.' }, { status: 403 });
+    }
+
+    // Visiting card security: prevent a member from pointing their card photo or
+    // avatar at another member's/unrelated uploaded file, or getting another file deleted.
+    const ownedMemberPrefix = `members/${id}/`;
+    const ownedIconPrefix = `card-link-icons/${id}/`;
+    if (
+      'cardPhotoStorageKey' in updates &&
+      updates.cardPhotoStorageKey &&
+      updates.cardPhotoStorageKey !== existingMember?.cardPhotoStorageKey &&
+      !String(updates.cardPhotoStorageKey).startsWith(ownedMemberPrefix)
+    ) {
+      return NextResponse.json({ error: 'Invalid card photo storage key.' }, { status: 403 });
+    }
+    if (
+      'avatarStorageKey' in updates &&
+      updates.avatarStorageKey &&
+      updates.avatarStorageKey !== existingMember?.avatarStorageKey &&
+      !String(updates.avatarStorageKey).startsWith(ownedMemberPrefix)
+    ) {
+      return NextResponse.json({ error: 'Invalid avatar storage key.' }, { status: 403 });
+    }
+    if (updates.cardSocials && Array.isArray(updates.cardSocials.customLinks)) {
+      const existingIconKeys = new Set(
+        (existingMember?.cardSocials?.customLinks || []).map((l: any) => l?.customIconStorageKey).filter(Boolean)
+      );
+      for (const link of updates.cardSocials.customLinks) {
+        if (
+          link?.customIconStorageKey &&
+          !existingIconKeys.has(link.customIconStorageKey) &&
+          !String(link.customIconStorageKey).startsWith(ownedIconPrefix)
+        ) {
+          return NextResponse.json({ error: 'Invalid custom link icon storage key.' }, { status: 403 });
+        }
+      }
     }
 
     // Persist a newly uploaded profile photo as a real file on disk under
@@ -163,6 +251,16 @@ export async function PATCH(
         }
       }
 
+      // Enforce unique cardSlug if explicitly supplied by client
+      if (typeof updates.cardSlug === 'string' && updates.cardSlug.trim()) {
+        const requestedSlug = slugifyName(updates.cardSlug);
+        const collision = next.find((m: any) => m.id !== id && m.cardSlug && m.cardSlug.toLowerCase() === requestedSlug);
+        if (collision) {
+          throw new Error(`The card link name "${requestedSlug}" is already taken by another member.`);
+        }
+        merged.cardSlug = requestedSlug;
+      }
+
       // First time the card is enabled, mint a stable public slug — done here
       // (inside the mutator) so it can see the full collection and dedupe
       // against every other member's slug before it's ever exposed publicly.
@@ -194,10 +292,10 @@ export async function PATCH(
       return next;
     });
 
-    if (previousStorageKey) {
+    if (previousStorageKey && previousStorageKey.startsWith(ownedMemberPrefix)) {
       await deleteStoredFile(previousStorageKey);
     }
-    if (previousCardPhotoStorageKey) {
+    if (previousCardPhotoStorageKey && previousCardPhotoStorageKey.startsWith(ownedMemberPrefix)) {
       await deleteStoredFile(previousCardPhotoStorageKey);
     }
     if (previousCustomIconStorageKeys.size > 0) {
@@ -205,7 +303,7 @@ export async function PATCH(
         (updates.cardSocials?.customLinks || []).map((l: any) => l.customIconStorageKey).filter(Boolean)
       );
       for (const key of previousCustomIconStorageKeys) {
-        if (!newCustomIconStorageKeys.has(key)) {
+        if (!newCustomIconStorageKeys.has(key) && key.startsWith(ownedIconPrefix)) {
           await deleteStoredFile(key);
         }
       }

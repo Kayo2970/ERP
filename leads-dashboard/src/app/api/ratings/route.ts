@@ -1,7 +1,15 @@
 import { NextResponse } from 'next/server';
 import { readCollection, mutateCollection } from '@/lib/server-db';
 import { requireSession, requirePermission } from '@/lib/session';
-import { canEvaluateEventStudent, getAccessLevelSettingsServer, isFaculty, isSocialMediaTeamMember, isSocialMediaPostTask, isTaskRatable } from '@/lib/permissions-server';
+import {
+  canEvaluateEventStudent,
+  getAccessLevelSettingsServer,
+  isDesignHead,
+  isFaculty,
+  isSocialMediaTeamMember,
+  isSocialMediaPostTask,
+  isTaskRatable,
+} from '@/lib/permissions-server';
 import { apiError } from '@/lib/api-error';
 
 export async function GET(request: Request) {
@@ -24,7 +32,6 @@ export async function POST(request: Request) {
   try {
     const actor = await requireSession(request);
     const settings = await getAccessLevelSettingsServer();
-    requirePermission(await canEvaluateEventStudent(actor, settings), 'You do not have permission to submit ratings.');
     const item = await request.json();
 
     // Direct correlation check: every rating MUST correlate directly to an existing task
@@ -36,6 +43,13 @@ export async function POST(request: Request) {
     if (!task) {
       return NextResponse.json({ error: 'Direct correlation check failed: no corresponding task found for this rating.' }, { status: 400 });
     }
+
+    const isDesignDeliverable =
+      task.isDesignDeliverable === true || /design approved|design deliverable/i.test(task.title || '');
+    const canRate =
+      (await canEvaluateEventStudent(actor, settings)) ||
+      (isDesignDeliverable && isDesignHead(actor, settings));
+    requirePermission(canRate, 'You do not have permission to submit ratings.');
 
     if (!isTaskRatable(task)) {
       return NextResponse.json({ error: 'Procurement tasks are administrative operations and are not subject to performance ratings or review.' }, { status: 400 });

@@ -86,7 +86,8 @@ export function policyTargetsUser(p: any, user: ServerUser): boolean {
   if (p.targetTiers?.length && typeof user.tier === 'number' && p.targetTiers.includes(user.tier)) return true;
   if (p.targetDesignationKeyword?.trim()) {
     const kw = p.targetDesignationKeyword.trim().toLowerCase();
-    if ((user.role || '').toLowerCase().includes(kw)) return true;
+    const role = (user.role || '').trim().toLowerCase();
+    if (p.targetDesignationExact ? role === kw : role.includes(kw)) return true;
   }
   return false;
 }
@@ -219,12 +220,37 @@ export function classifyApprovalUpdate(stored: any, updates: Record<string, any>
   return 'plain';
 }
 
+/**
+ * Returns true if the actor is the submitter of a pending record.
+ * Super User (tier 1) is the only actor allowed to decide their own request.
+ */
+export function isSelfApproval(stored: any, actor: ServerUser): boolean {
+  if (!actor || !stored || actor.tier === 1) return false;
+  if (stored.submittedByEmail && actor.email && String(stored.submittedByEmail).toLowerCase() === String(actor.email).toLowerCase()) {
+    return true;
+  }
+  if (stored.submittedById && actor.id && String(stored.submittedById) === String(actor.id)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * When deleting an approval request, remove the underlying entity (event/task/member)
+ * ONLY if it is a brand-new record that was never approved (`pending_create`).
+ * Already-approved records (or pending edits/deletes on existing records) stay.
+ */
+export function canSafelyDeletePendingEntity(record: any): boolean {
+  if (!record) return false;
+  return record.approvalStatus === 'pending_create';
+}
+
 /** Whether `actor` is the resolved approver for a pending record (Super User always; never the submitter). */
 export async function canDecidePending(stored: any, actor: ServerUser, extraCentreHeadCheck?: (u: ServerUser) => boolean): Promise<boolean> {
   if (!actor || !stored) return false;
   if (actor.tier === 1) return true;
   if (!isPendingState(stored.approvalStatus)) return false;
-  if (stored.submittedByEmail && actor.email && String(stored.submittedByEmail).toLowerCase() === String(actor.email).toLowerCase()) return false;
+  if (isSelfApproval(stored, actor)) return false;
   if (stored.approverType === 'SPECIFIC_MEMBER') return actor.id === stored.approverMemberId;
   if (stored.approverType === 'POLICY_TAG' && stored.approverPolicyTagId) {
     const tag = (await readCollection<any>('groupPolicies')).find((p: any) => p.id === stored.approverPolicyTagId);
@@ -233,6 +259,43 @@ export async function canDecidePending(stored: any, actor: ServerUser, extraCent
   const settings = await getAccessLevelSettingsServer();
   const { isCentreHead } = await import('./permissions-server');
   return isCentreHead(actor, settings) || !!extraCentreHeadCheck?.(actor);
+}
+
+/**
+ * Generic server-side gate for any action in any module.
+ * Ensures every action marked "Requires approval" really waits for approval,
+ * one action at a time (never batched). If a policy grants access via capability
+ * OR moduleAccess.edit === 'ALL'/'OWN' and requiresApproval is true, returns requiresApproval: true.
+ */
+export async function gateGenericAction(
+  user: ServerUser,
+  capabilities: string[],
+  moduleKey: string,
+  builtInGranted: boolean
+): Promise<GateDecision> {
+  if (!user) return NOT_ALLOWED;
+  if (user.tier === 1 || builtInGranted) return { allowed: true, requiresApproval: false };
+
+  const now = new Date().toISOString();
+  const policies = (await readCollection<any>('groupPolicies') || []).filter((p: any) => {
+    if (!policyIsActive(p, now) || !policyTargetsUser(p, user)) return false;
+    const hasCap = capabilities.some((c) => p.capabilities?.includes(c));
+    const modEdit = p.moduleAccess?.[moduleKey]?.edit;
+    return hasCap || modEdit === 'ALL' || modEdit === 'OWN';
+  });
+  if (policies.length === 0) return NOT_ALLOWED;
+  if (policies.some((p: any) => !p.requiresApproval)) return { allowed: true, requiresApproval: false };
+
+  const p = policies[0];
+  return applyApproverOverrideToGate(user, {
+    allowed: true,
+    requiresApproval: true,
+    approverType: p.approverType || 'CENTER_HEAD',
+    approverMemberId: p.approverMemberId,
+    approverPolicyTagId: p.approverPolicyTagId,
+    approverName: await approverNameFor(p),
+    policyName: p.name,
+  });
 }
 
 /** Turn a direct edit into a held pending_edit: the proposed fields move into `pendingChange`, the rest of the record is untouched. */
@@ -276,8 +339,25 @@ const TASK_EDIT_KEYS = new Set([
   'assigneeIds', 'assigneeType', 'dueDate', 'taskCategory', 'designCategory', 'briefDescription', 'canvaLink', 'isSocialMediaPost',
 ]);
 export const taskEditKeys = (u: Record<string, unknown>) => Object.keys(u).filter((k) => TASK_EDIT_KEYS.has(k));
-/** Tasks the app creates for itself (procurement etc.) are not "someone assigning a task". */
-export const isSystemTask = (t: any) => !!(t && (t.workflowType || t.isProcurement || t.procurementId));
+/**
+ * Tasks the app creates for itself (procurement, caption approval, holiday social,
+ * event social post, report assignment, etc.) are not "someone assigning a task".
+ * NOTE for Agent 5: Approving a design must close only that Design Zone task;
+ * the parent event task closes only when all design tasks for it are done.
+ */
+const BUILT_IN_TASK_WORKFLOWS = new Set([
+  'procurement',
+  'holiday_social_approval',
+  'holiday_design_social',
+  'event_social_post',
+  'design_social_posting',
+  'event_report_assignment',
+  'event_report_request',
+  'caption_approval',
+  'design_caption_approval',
+]);
+export const isSystemTask = (t: any) =>
+  !!(t && (t.isProcurement || t.procurementId || (t.workflowType && (BUILT_IN_TASK_WORKFLOWS.has(t.workflowType) || !!t.workflowType))));
 
 export async function gateTaskAction(user: ServerUser, action: 'CREATE' | 'EDIT'): Promise<GateDecision> {
   if (!user) return { allowed: true, requiresApproval: false };

@@ -29,10 +29,58 @@ function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * Convert a bare date string (YYYY-MM-DD) to the end of that day in India
+ * Standard Time (IST, UTC+05:30), i.e. 23:59:59.999+05:30 as an ISO string.
+ * Prevents policies from expiring at 5:29 AM IST the next morning.
+ */
+export function endOfDayIST(dateStr: string): string {
+  const s = (dateStr || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return '';
+  const d = new Date(`${s}T23:59:59.999+05:30`);
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+}
+
+/** Exact case-insensitive job title match (trimmed). */
+export function isExactJobTitleMatch(role: string, keyword: string): boolean {
+  return (role || '').trim().toLowerCase() === (keyword || '').trim().toLowerCase();
+}
+
+/** True for Faculty Ambassador roles — always treated as students, never as Faculty. */
+export function isFacultyAmbassador(user: SessionUser): boolean {
+  if (!user) return false;
+  const role = ((user as any)?.role || '').toLowerCase();
+  return role.includes('faculty ambassador');
+}
+
+/** True for Advisory Board members (division, tier 4, or role containing "advisory"). */
+export function isAdvisoryBoard(user: SessionUser): boolean {
+  if (!user) return false;
+  const division = ((user as any)?.division || '').toLowerCase();
+  const role = ((user as any)?.role || '').toLowerCase();
+  return division === 'advisory board' || user.tier === 4 || role.includes('advisory');
+}
+
+/** Vice President specifically (not plain President). */
+export function isVicePresident(user: SessionUser): boolean {
+  if (!user) return false;
+  const role = ((user as any)?.role || '').toLowerCase();
+  return role.includes('vice president');
+}
+
+/** Capabilities & modules that only Super User, Centre Head, or Advisor may grant. */
+export const PRIVILEGED_ESCALATION_CAPABILITIES = ['MANAGE_BACKUP', 'MANAGE_GROUP_POLICIES'] as const;
+export const PRIVILEGED_ESCALATION_MODULES: ModuleAccessKey[] = ['BACKUP', 'POLICIES'];
+
+/** Only Super User, Centre Head, or Advisor can grant Backup & Restore or Group Policies rights. */
+export function canGrantPrivilegedAccess(user: SessionUser): boolean {
+  if (!user) return false;
+  return isSuperUser(user) || isCentreHead(user) || isAdvisor(user);
+}
+
 /** Check if user holds an executive role: President, Vice President, Chief
  *  Coordinator, or Faculty Ambassador (Core Committee/Advisory Board — see
- *  directory/page.tsx's CorePosition options — deliberately given identical
- *  standing to Chief Coordinator by matching here). */
+ *  directory/page.tsx's CorePosition options). */
 export function isExecutiveRole(user: SessionUser): boolean {
   if (!user) return false;
   const role = ((user as any)?.role || '').toLowerCase();
@@ -475,7 +523,8 @@ function memberMatchesPolicy(member: Member, policy: GroupPolicy): boolean {
   if (policy.targetTiers?.length && policy.targetTiers.includes(member.tier)) return true;
   if (policy.targetDesignationKeyword?.trim()) {
     const kw = policy.targetDesignationKeyword.trim().toLowerCase();
-    if ((member.role || '').toLowerCase().includes(kw)) return true;
+    const role = (member.role || '').trim().toLowerCase();
+    if ((policy as any).targetDesignationExact ? role === kw : role.includes(kw)) return true;
   }
   return false;
 }
@@ -586,17 +635,58 @@ export function resolveModuleEditOverride(user: SessionUser, moduleKey: ModuleAc
 
 /**
  * Explicit View override from a Group Policy for `moduleKey`: 'ALL' grants
- * unrestricted view access; 'NONE' revokes view access; 'OWN' limits view
+ * unrestricted view access; 'NONE' blocks access completely; 'OWN' limits view
  * to records this member created or met. Returns undefined when no policy sets a view override.
+ * Super User (tier 1) always resolves to 'ALL'.
  */
-export function resolveModuleViewOverride(user: SessionUser, moduleKey: ModuleAccessKey): 'ALL' | 'OWN' | undefined {
+export function resolveModuleViewOverride(user: SessionUser, moduleKey: ModuleAccessKey): 'ALL' | 'OWN' | 'NONE' | undefined {
   if (user?.tier === 1) return 'ALL';
   const views = matchingModulePolicies(user, moduleKey)
-    .map(p => p.moduleAccess?.[moduleKey]?.view)
-    .filter((v): v is 'ALL' | 'OWN' => v === 'ALL' || v === 'OWN');
+    .map(p => (p.moduleAccess?.[moduleKey]?.view as 'ALL' | 'OWN' | 'NONE' | undefined))
+    .filter((v): v is 'ALL' | 'OWN' | 'NONE' => v === 'ALL' || v === 'OWN' || v === 'NONE');
   if (views.length === 0) return undefined;
   if (views.includes('ALL')) return 'ALL';
-  return 'OWN';
+  if (views.includes('OWN')) return 'OWN';
+  return 'NONE';
+}
+
+/** True if a Group Policy explicitly blocks access to `moduleKey` (View = None). */
+export function isModuleBlocked(user: SessionUser, moduleKey: ModuleAccessKey): boolean {
+  if (!user || user.tier === 1) return false;
+  return resolveModuleViewOverride(user, moduleKey) === 'NONE';
+}
+
+/** True if a Group Policy explicitly makes `moduleKey` view-only (Edit = None). */
+export function isModuleViewOnly(user: SessionUser, moduleKey: ModuleAccessKey): boolean {
+  if (!user || user.tier === 1) return false;
+  return resolveModuleEditOverride(user, moduleKey) === 'NONE';
+}
+
+/** True if a Group Policy limits `moduleKey` to the user's own items (View or Edit = Own). */
+export function isModuleOwnOnly(user: SessionUser, moduleKey: ModuleAccessKey): boolean {
+  if (!user || user.tier === 1) return false;
+  const v = resolveModuleViewOverride(user, moduleKey);
+  const e = resolveModuleEditOverride(user, moduleKey);
+  return v === 'OWN' || e === 'OWN';
+}
+
+/**
+ * Standing Guest Directory access among students: ONLY General Secretaries,
+ * Chief Coordinators, President, Vice President, and Advisory Board
+ * (plus Professors/Faculty and Centre Head/Super Users).
+ * Faculty Ambassadors are explicitly excluded.
+ */
+export function isStandingGuestDirectoryMember(user: SessionUser): boolean {
+  if (!user || isAlumniRole(user)) return false;
+  if (user.tier === 1 || isCentreHead(user) || isFaculty(user)) return true;
+  if (isFacultyAmbassador(user)) return false;
+  return (
+    isGeneralSecretary(user) ||
+    isChiefCoordinator(user) ||
+    isPresident(user) ||
+    isVicePresident(user) ||
+    isAdvisoryBoard(user)
+  );
 }
 
 export function isOwnCreatedGuest(guest: { createdBy?: string; metBy?: string }, user: SessionUser): boolean {
@@ -626,7 +716,7 @@ function isOwnCreatedRecordEditable(record: { createdBy?: string; metBy?: string
   return Date.now() - createdAt <= SELF_EDIT_WINDOW_MS;
 }
 
-/** Check if user can view a specific guest record (strictly filtered when moduleAccess.GUEST_DIRECTORY.view === 'OWN' or edit === 'OWN'). */
+/** Check if user can view a specific guest record (strictly filtered when moduleAccess.GUEST_DIRECTORY.view === 'OWN' or edit === 'OWN'; blocked on 'NONE'). */
 export function canViewGuestRecord(guest: Guest, user: SessionUser): boolean {
   if (!user) return false;
   if (user.tier === 1) return true;
@@ -634,7 +724,7 @@ export function canViewGuestRecord(guest: Guest, user: SessionUser): boolean {
   const viewOverride = resolveModuleViewOverride(user, 'GUEST_DIRECTORY');
   const editOverride = resolveModuleEditOverride(user, 'GUEST_DIRECTORY');
 
-  if (editOverride === 'NONE' && !viewOverride) return false;
+  if (viewOverride === 'NONE' || (editOverride === 'NONE' && !viewOverride)) return false;
 
   // An explicit 'OWN' override ALWAYS takes precedence over built-in role/tier defaults
   if (viewOverride === 'OWN' || editOverride === 'OWN' || hasModuleViewOwnRestriction(user, 'GUEST_DIRECTORY')) {
@@ -645,10 +735,10 @@ export function canViewGuestRecord(guest: Guest, user: SessionUser): boolean {
     return true;
   }
 
-  // Built-in default: Centre Head has full view access when no policy override exists
-  if (isCentreHead(user)) return true;
+  // Standing Guest Directory members can view any entry
+  if (isStandingGuestDirectoryMember(user)) return true;
 
-  // All other users holding access default to viewing only their own created/met guests
+  // Temporary / policy-only users default to viewing only their own created/met guests
   return isOwnCreatedGuest(guest, user);
 }
 
@@ -679,17 +769,20 @@ export function canEditMemberRecordRow(member: Member, user: SessionUser): boole
 }
 
 /**
- * Per-row Guest Directory edit permission — explicit Group Policy 'OWN' or 'ALL'
- * override ALWAYS takes precedence over built-in role defaults.
+ * Per-row Guest Directory edit permission — explicit Group Policy 'OWN', 'NONE',
+ * or 'ALL' override ALWAYS takes precedence over built-in role defaults.
+ * Standing members can edit any entry; temporary 'OWN' users can edit their
+ * own entry only once within 24 hours.
  */
 export function canEditGuestRecord(guest: Guest, user: SessionUser): boolean {
   if (!user) return false;
   if (user?.tier === 1) return true;
+  const viewOverride = resolveModuleViewOverride(user, 'GUEST_DIRECTORY');
   const override = resolveModuleEditOverride(user, 'GUEST_DIRECTORY');
-  if (override === 'NONE') return false;
+  if (viewOverride === 'NONE' || override === 'NONE') return false;
   if (override === 'ALL') return true;
-  if (override === 'OWN') return isOwnCreatedRecordEditable(guest, user);
-  if (isCentreHead(user)) return true;
+  if (override === 'OWN' || viewOverride === 'OWN') return isOwnCreatedRecordEditable(guest, user);
+  if (isStandingGuestDirectoryMember(user)) return true;
   if (!canAccessGuestDirectory(user)) return false;
   return isOwnCreatedRecordEditable(guest, user);
 }
@@ -710,8 +803,11 @@ export function isRestrictedDirectoryEditor(user: SessionUser): boolean {
 /** Same as isRestrictedDirectoryEditor, for the Guest Directory page. */
 export function isRestrictedGuestEditor(user: SessionUser): boolean {
   if (user?.tier === 1) return false;
-  if (resolveModuleEditOverride(user, 'GUEST_DIRECTORY') === 'ALL') return false;
-  return !isCentreHead(user);
+  const override = resolveModuleEditOverride(user, 'GUEST_DIRECTORY');
+  const viewOverride = resolveModuleViewOverride(user, 'GUEST_DIRECTORY');
+  if (override === 'OWN' || viewOverride === 'OWN') return true;
+  if (override === 'ALL') return false;
+  return !isStandingGuestDirectoryMember(user);
 }
 
 export interface ApprovalRequirement {
@@ -905,8 +1001,11 @@ export function canViewReimbursement(claim: ReimbursementItem, user: SessionUser
   return false;
 }
 
-/** Event creation — leadership, Core Committee, any Head, or an EVENTS_CREATE grant. */
+/** Event creation — leadership, Core Committee, any Head, or an EVENTS_CREATE grant. Edit 'NONE' makes Events view-only. */
 export function canCreateEvent(user: SessionUser): boolean {
+  if (!user) return false;
+  if (user.tier === 1) return true;
+  if (resolveModuleEditOverride(user, 'EVENTS') === 'NONE') return false;
   return isBaseLeadership(user) || isCoreCommitteeTier(user) || isHeadRole(user) || hasCapability(user, 'EVENTS_CREATE');
 }
 
@@ -923,8 +1022,11 @@ export function canEditEvent(user: SessionUser): boolean {
   return isBaseLeadership(user) || isCoreCommitteeTier(user) || isHeadRole(user) || hasCapability(user, 'EVENTS_EDIT');
 }
 
-/** Event deletion — base leadership only by default, or an EVENTS_DELETE grant. */
+/** Event deletion — base leadership only by default, or an EVENTS_DELETE grant. Edit 'NONE' blocks deletion. */
 export function canDeleteEvent(user: SessionUser): boolean {
+  if (!user) return false;
+  if (user.tier === 1) return true;
+  if (resolveModuleEditOverride(user, 'EVENTS') === 'NONE') return false;
   return isBaseLeadership(user) || hasCapability(user, 'EVENTS_DELETE');
 }
 
@@ -945,14 +1047,25 @@ export function canManageEventPasses(user: SessionUser): boolean {
   return isBaseLeadership(user) || isHeadRole(user) || user.tier === 2.5 || hasCapability(user, 'MANAGE_EVENT_PASSES') || hasCapability(user, 'EVENTS_EDIT');
 }
 
-/** Check if user is authorized to scan QR passes at turnstiles/entrances to verify and check in attendees. */
+/**
+ * Check if user is authorized to scan QR passes at turnstiles/entrances to verify and check in attendees.
+ * Core Committee and Advisory Board get the desk scanner from their role; department heads keep their pass rights.
+ */
 export function canScanEventPasses(user: SessionUser): boolean {
   if (!user) return false;
   if (user.tier === 1) return true;
   const editOverride = resolveModuleEditOverride(user, 'EVENT_PASSES');
   const viewOverride = resolveModuleViewOverride(user, 'EVENT_PASSES');
+  if (viewOverride === 'NONE') return false;
   if (editOverride === 'NONE' && viewOverride === 'OWN') return false;
-  return canManageEventPasses(user) || hasCapability(user, 'SCAN_EVENT_PASSES') || viewOverride === 'ALL';
+  if (canManageEventPasses(user) || hasCapability(user, 'SCAN_EVENT_PASSES') || viewOverride === 'ALL') return true;
+  if (isCoreCommitteeTier(user) || (user as any)?.division === 'Core Committee' || isAdvisoryBoard(user)) return true;
+  return false;
+}
+
+/** Named alias for desk scanner permission (Core Committee, Advisory Board, Heads, leadership, or SCAN_EVENT_PASSES). */
+export function canUseDeskScanner(user: SessionUser): boolean {
+  return canScanEventPasses(user);
 }
 
 /** Edit an issued pass (details, design, QR, wallet re-issue). Managers always can; the capability extends it to others. */
@@ -979,15 +1092,19 @@ export function canDesignCertificates(user: SessionUser): boolean {
   return canEditEventPasses(user) || hasCapability(user, 'CERTIFICATES_DESIGN');
 }
 
-/** Delete issued event passes. */
+/** Delete issued event passes. Edit 'NONE' blocks deletion. */
 export function canDeleteEventPasses(user: SessionUser): boolean {
   if (!user) return false;
+  if (user.tier === 1) return true;
+  if (resolveModuleEditOverride(user, 'EVENT_PASSES') === 'NONE') return false;
   return canManageEventPasses(user) || hasCapability(user, 'EVENT_PASSES_DELETE');
 }
 
 /** Delete issued certificates. Anyone who can delete passes keeps this; CERTIFICATES_DELETE grants it on its own. */
 export function canDeleteCertificates(user: SessionUser): boolean {
   if (!user) return false;
+  if (user.tier === 1) return true;
+  if (resolveModuleEditOverride(user, 'EVENT_PASSES') === 'NONE') return false;
   return canDeleteEventPasses(user) || hasCapability(user, 'CERTIFICATES_DELETE');
 }
 
@@ -1210,8 +1327,11 @@ export function canViewTaskDelegationTrail(user: SessionUser): boolean {
   return isCentreHead(user) || isEventsHeadGgCampus(user);
 }
 
-/** Task creation — leadership, Core Committee, any Head, or a TASKS_CREATE grant. */
+/** Task creation — leadership, Core Committee, any Head, or a TASKS_CREATE grant. Edit 'NONE' makes Tasks view-only. */
 export function canCreateTask(user: SessionUser): boolean {
+  if (!user) return false;
+  if (user.tier === 1) return true;
+  if (resolveModuleEditOverride(user, 'TASKS') === 'NONE') return false;
   return isBaseLeadership(user) || isCoreCommitteeTier(user) || isHeadRole(user) || hasCapability(user, 'TASKS_CREATE');
 }
 
@@ -1228,11 +1348,13 @@ export function canEditTask(user: SessionUser): boolean {
 
 /**
  * Task deletion — base leadership or a TASKS_DELETE grant can delete any task
- * immediately. Passing the task additionally lets its own creator delete it
- * (no approval needed — deleting your own not-yet-relevant task is not the
- * same risk as deleting someone else's).
+ * immediately. Passing the task additionally lets its own creator delete it.
+ * Edit 'NONE' blocks deletion.
  */
 export function canDeleteTask(user: SessionUser, task?: TaskItem): boolean {
+  if (!user) return false;
+  if (user.tier === 1) return true;
+  if (resolveModuleEditOverride(user, 'TASKS') === 'NONE') return false;
   if (isBaseLeadership(user) || hasCapability(user, 'TASKS_DELETE')) return true;
   if (task && user?.name && task.creatorName === user.name) return true;
   return false;
@@ -1244,19 +1366,37 @@ export function canManageTasks(user: SessionUser): boolean {
 }
 
 /**
+ * President, Vice President, and Chief Coordinators keep seeing all tasks and
+ * deadlines (plus Super User, Centre Head, Base Leadership, or TASKS_VIEW_ALL).
+ * Respects an explicit Group Policy View = 'NONE' or 'OWN' override.
+ */
+export function canViewAllTaskDeadlines(user: SessionUser): boolean {
+  if (!user) return false;
+  if (user.tier === 1) return true;
+  const viewOverride = resolveModuleViewOverride(user, 'TASKS');
+  if (viewOverride === 'NONE' || viewOverride === 'OWN') return false;
+  if (viewOverride === 'ALL' || hasCapability(user, 'TASKS_VIEW_ALL')) return true;
+  return isBaseLeadership(user) || isCentreHead(user) || isPresident(user) || isVicePresident(user) || isChiefCoordinator(user) || isExecutiveRole(user);
+}
+
+/**
  * Extended task visibility: wraps the existing `canViewTask` (individual assignee /
  * event-committee membership) and adds department-scoped visibility for Heads, so a
  * Head sees every task assigned to a member of their own department, not just tasks
- * they personally own or committees they sit on. A TASKS_VIEW_ALL grant sees every
- * task outright — purely additive, since Tasks already default to "own only" for
- * everyone without one of these grants.
+ * they personally own or committees they sit on. Respects explicit Group Policy
+ * View = 'NONE' / 'OWN' overrides so policies can override built-in access.
  */
 export function canViewTaskExtended(task: TaskItem, user: SessionUser): boolean {
-  if (hasCapability(user, 'TASKS_VIEW_ALL') || hasModuleViewAllGrant(user, 'TASKS')) return true;
+  if (!user) return false;
+  if (user.tier === 1) return true;
+  const viewOverride = resolveModuleViewOverride(user, 'TASKS');
+  if (viewOverride === 'NONE') return false;
+  if (viewOverride === 'OWN') return canViewTask(task as any, user as any);
+  if (viewOverride === 'ALL' || hasCapability(user, 'TASKS_VIEW_ALL')) return true;
   if (isExecutiveRole(user)) return true;
   if (canViewTask(task as any, user as any)) return true;
   if (isSocialMediaPostTask(task) && isSocialMediaHeadOrSrHead(user)) return true;
-  if (!user || !isHeadRole(user)) return false;
+  if (!isHeadRole(user)) return false;
 
   const department = user.department || resolveMember(user)?.department;
   if (!department) return false;
@@ -1357,11 +1497,102 @@ export function canEditRating(rating: RatingItem, user: SessionUser): boolean {
  * Full member roster visibility: everyone tier <= 5 (Advisory Board through Core
  * Committee, which already covers every Head-role member seeded at tier 5, plus the
  * tier-3 "Head of Events" case). Training Associates (tier 6) and Alumni (tier 7) only
- * see their own profile.
+ * see their own profile. Explicit Group Policy View = 'OWN' or 'NONE' restricts
+ * visibility to the user's own profile (never locking them out of their own profile).
  */
 export function canViewFullDirectory(user: SessionUser): boolean {
-  if (isAlumniRole(user)) return false;
-  return !!user && (user.tier <= 5 || isHeadRole(user) || isExecutiveRole(user) || hasCapability(user, 'VIEW_FULL_DIRECTORY') || hasModuleViewAllGrant(user, 'DIRECTORY'));
+  if (!user || isAlumniRole(user)) return false;
+  if (user.tier === 1) return true;
+  const viewOverride = resolveModuleViewOverride(user, 'DIRECTORY');
+  if (viewOverride === 'OWN' || viewOverride === 'NONE') return false;
+  if (viewOverride === 'ALL' || hasCapability(user, 'VIEW_FULL_DIRECTORY')) return true;
+  return user.tier <= 5 || isHeadRole(user) || isExecutiveRole(user);
+}
+
+/**
+ * Checks whether `actor` may add a member at the given division/tier/role level.
+ * - Super User (tier 1) can always add anyone.
+ * - Super User level can NEVER be granted through Group Policy or by a non-Super-User.
+ * - Centre Head / Advisor level can only be granted by Super User, Centre Head, or Advisor.
+ * - Group Policy EDIT_DIRECTORY: trainee can add only students; faculty can add faculty and students.
+ */
+export function canAddMemberWithLevel(
+  actor: SessionUser,
+  targetDivision?: string,
+  targetTier?: number,
+  targetRole?: string
+): { allowed: boolean; reason?: string } {
+  if (!actor || isAlumniRole(actor)) return { allowed: false, reason: 'Not authorized to add members.' };
+  const roleLower = (targetRole || '').toLowerCase();
+  const isTargetSuperUser = targetTier === 1 || roleLower.includes('super user') || roleLower.includes('superuser');
+  if (isTargetSuperUser && actor.tier !== 1) {
+    return { allowed: false, reason: 'Super User level can never be granted this way.' };
+  }
+  if (actor.tier === 1) return { allowed: true };
+
+  const isTargetHighPriv =
+    (typeof targetTier === 'number' && targetTier <= 2) ||
+    (!roleLower.includes('chief advisor') &&
+      (roleLower.includes('centre head') || roleLower.includes('center head') || /\badvisor\b/i.test(roleLower)));
+
+  if (isCentreHead(actor) || isAdvisor(actor)) {
+    return { allowed: true };
+  }
+
+  if (isTargetHighPriv) {
+    return { allowed: false, reason: 'Only a Super User, Centre Head, or Advisor can assign Centre Head or Advisor level.' };
+  }
+
+  const hasPolicyAdd =
+    hasCapability(actor, 'EDIT_DIRECTORY') ||
+    resolveModuleEditOverride(actor, 'DIRECTORY') === 'ALL';
+  if (!hasPolicyAdd) {
+    return { allowed: false, reason: 'You do not have permission to add members.' };
+  }
+
+  const isTargetFaculty =
+    targetDivision === 'Faculty' ||
+    ((roleLower.includes('faculty') || roleLower.includes('professor') || roleLower.includes('prof.')) &&
+      !roleLower.includes('faculty ambassador'));
+
+  if (isTargetFaculty && !isFaculty(actor)) {
+    return { allowed: false, reason: 'Only faculty (or Centre Head / Advisor / Super User) can add faculty members.' };
+  }
+
+  return { allowed: true };
+}
+
+/** True when a role/tier assignment would give Centre Head or Advisor level (triggers confirmation warning). */
+export function isTargetHighPrivilegeRole(targetTier?: number, targetRole?: string): boolean {
+  if (typeof targetTier === 'number' && targetTier <= 2) return true;
+  const r = (targetRole || '').toLowerCase();
+  if (!r || r.includes('chief advisor')) return false;
+  return r.includes('centre head') || r.includes('center head') || /\badvisor\b/i.test(r);
+}
+
+/**
+ * Self-edit lock: nobody whose member editing comes from a Group Policy can
+ * change their own title, tier, division, or department.
+ */
+export function isSelfTitleOrLevelEditBlocked(
+  actor: SessionUser,
+  targetMember: { id?: string; email?: string },
+  updates: Record<string, any>
+): { blocked: boolean; reason?: string } {
+  if (!actor || !targetMember || actor.tier === 1 || isCentreHead(actor) || isAdvisor(actor)) {
+    return { blocked: false };
+  }
+  const sameId = !!(actor.id && targetMember.id && actor.id === targetMember.id);
+  const sameEmail = !!(actor.email && targetMember.email && actor.email.toLowerCase() === targetMember.email.toLowerCase());
+  if (!sameId && !sameEmail) return { blocked: false };
+  const lockedFields = ['role', 'tier', 'division', 'department'];
+  if (lockedFields.some(f => f in updates && updates[f] !== undefined)) {
+    return {
+      blocked: true,
+      reason: 'Security warning: members with Group Policy directory access cannot change their own title or access level.',
+    };
+  }
+  return { blocked: false };
 }
 
 /**
@@ -1443,9 +1674,11 @@ export function canSetMemberPassword(user: SessionUser): boolean {
   return user?.tier === 1;
 }
 
-/** Check if user is in the Faculty division or holds a professor/faculty title. */
+/** Check if user is in the Faculty division or holds a professor/faculty title.
+ *  Faculty Ambassadors are explicitly excluded — they are students, never Faculty. */
 export function isFaculty(user: SessionUser): boolean {
   if (!user) return false;
+  if (isFacultyAmbassador(user)) return false;
   if (user.division === 'Faculty') return true;
   const role = (user.role || '').toLowerCase();
   return role.includes('faculty') || role.includes('professor') || role.includes('prof.');
@@ -1506,17 +1739,32 @@ export function isSocialMediaPostTask(task: {
   return title.includes('social media') || title.includes('[social media posting]');
 }
 
-/** Guest Directory (visiting-card contacts) — Centre Head, Faculty, Executive Council, or a GUEST_DIRECTORY_ACCESS/moduleAccess grant. */
+/**
+ * Guest Directory (visiting-card contacts) — standing access for Centre Head,
+ * Super User, Faculty/Professors, General Secretaries, Chief Coordinators,
+ * President, Vice President, and Advisory Board (Faculty Ambassadors excluded).
+ * Explicit Group Policy View/Edit 'NONE' blocks access completely; 'OWN'/'ALL'
+ * or GUEST_DIRECTORY_ACCESS grants access.
+ */
 export function canAccessGuestDirectory(user: SessionUser): boolean {
-  if (isAlumniRole(user)) return false;
-  if (resolveModuleEditOverride(user, 'GUEST_DIRECTORY') === 'NONE') return false;
-  return isCentreHead(user) || isFaculty(user) || isExecutiveRole(user) || hasCapability(user, 'GUEST_DIRECTORY_ACCESS') || !!resolveModuleEditOverride(user, 'GUEST_DIRECTORY');
+  if (!user || isAlumniRole(user)) return false;
+  if (user.tier === 1) return true;
+  const viewOverride = resolveModuleViewOverride(user, 'GUEST_DIRECTORY');
+  const editOverride = resolveModuleEditOverride(user, 'GUEST_DIRECTORY');
+  if (viewOverride === 'NONE' || editOverride === 'NONE') return false;
+  if (viewOverride === 'ALL' || viewOverride === 'OWN' || editOverride === 'ALL' || editOverride === 'OWN') return true;
+  if (hasCapability(user, 'GUEST_DIRECTORY_ACCESS')) return true;
+  return isStandingGuestDirectoryMember(user);
 }
 
 /** Check if user can delete contacts from guest directory — Centre Head/Super User by default, or an explicit GUEST_DIRECTORY_DELETE grant. */
 export function canRemoveGuestContact(user: SessionUser): boolean {
-  if (isExecutiveRole(user) || isAlumniRole(user)) return false;
-  return isCentreHead(user) || user?.tier === 1 || hasCapability(user, 'GUEST_DIRECTORY_DELETE');
+  if (!user || isAlumniRole(user)) return false;
+  if (user.tier === 1) return true;
+  if (resolveModuleEditOverride(user, 'GUEST_DIRECTORY') === 'NONE') return false;
+  if (resolveModuleViewOverride(user, 'GUEST_DIRECTORY') === 'NONE') return false;
+  if (isExecutiveRole(user) && !isCentreHead(user)) return false;
+  return isCentreHead(user) || hasCapability(user, 'GUEST_DIRECTORY_DELETE');
 }
 
 /**
@@ -1621,9 +1869,11 @@ export function canCreateAnnouncement(user: SessionUser): boolean {
   return isBaseLeadership(user) || isCoreCommitteeTier(user) || user.tier === 4 || user.tier === 5 || isFaculty(user) || isHeadRole(user) || hasCapability(user, 'CREATE_ANNOUNCEMENT');
 }
 
-/** Delete/retract a published announcement — Centre Head, Super User, or a DELETE_ANNOUNCEMENT grant. Enforced server-side too, see /api/announcements/[id]'s DELETE. */
+/** Delete/retract a published announcement — Centre Head, Super User, or a DELETE_ANNOUNCEMENT grant. Enforced server-side too, see /api/announcements/[id]'s DELETE. Edit 'NONE' blocks deletion. */
 export function canDeleteAnnouncement(user: SessionUser): boolean {
   if (!user) return false;
+  if (user.tier === 1) return true;
+  if (resolveModuleEditOverride(user, 'ANNOUNCEMENTS') === 'NONE') return false;
   return isCentreHead(user) || hasCapability(user, 'DELETE_ANNOUNCEMENT');
 }
 
@@ -1691,16 +1941,101 @@ export function canManageGuestInvites(user: SessionUser): boolean {
   return isCentreHead(user) || hasCapability(user, 'MANAGE_GUEST_INVITES');
 }
 
-/** Backup & Restore access — Super User by default, or a MANAGE_BACKUP grant. Deliberately no moduleAccess 'NONE' override: this always stays at least Super-User-only, never revocable from the one account that must always be able to recover the system. */
+/** Backup & Restore access — Super User by default, or a MANAGE_BACKUP grant / moduleAccess.BACKUP.edit === 'ALL'.
+ *  Never revocable from Super User (tier 1). */
 export function canManageBackup(user: SessionUser): boolean {
-  return user?.tier === 1 || hasCapability(user, 'MANAGE_BACKUP');
+  if (!user) return false;
+  if (user.tier === 1) return true;
+  const editOverride = resolveModuleEditOverride(user, 'BACKUP');
+  if (editOverride === 'NONE') return false;
+  if (editOverride === 'ALL') return true;
+  return hasCapability(user, 'MANAGE_BACKUP');
 }
 
 /** Email Management access — Super User/Centre Head by default, or a MANAGE_EMAIL_SETTINGS grant. */
 export function canManageEmailSettings(user: SessionUser): boolean {
+  if (!user) return false;
+  if (user.tier === 1) return true;
   const override = resolveModuleEditOverride(user, 'EMAIL');
+  if (override === 'NONE') return false;
   if (override === 'ALL') return true;
-  return user?.tier === 1 || isCentreHead(user) || hasCapability(user, 'MANAGE_EMAIL_SETTINGS');
+  return isCentreHead(user) || hasCapability(user, 'MANAGE_EMAIL_SETTINGS');
+}
+
+/**
+ * Centre mailbox lock helper: allows anyone allowed to send mail AND preserves
+ * event pass email, certificate email, and termination notice sending today.
+ */
+export function canSendCentreMail(
+  actor: SessionUser,
+  context?: { purpose?: 'event_pass' | 'termination_notice' | 'certificate' | 'general' }
+): boolean {
+  if (!actor) return false;
+  if (actor.tier === 1 || isCentreHead(actor) || isAdvisor(actor) || canManageEmailSettings(actor)) return true;
+  const purpose = context?.purpose;
+  if (purpose === 'event_pass') return canDispatchEventPasses(actor);
+  if (purpose === 'certificate') return canSendCertificates(actor);
+  if (purpose === 'termination_notice') return canTerminateMember(actor);
+  return false;
+}
+
+/** Performance Reports module view helper (wired to moduleAccess.REPORTS). */
+export function canViewReports(user: SessionUser): boolean {
+  if (!user || isAlumniRole(user)) return false;
+  if (user.tier === 1) return true;
+  const viewOverride = resolveModuleViewOverride(user, 'REPORTS');
+  if (viewOverride === 'NONE') return false;
+  if (viewOverride === 'ALL' || viewOverride === 'OWN') return true;
+  return isBaseLeadership(user) || isCentreHead(user) || isAdvisor(user) || isHeadRole(user) || hasCapability(user, 'VIEW_ALL_REPORTS');
+}
+
+/** Performance Reports module edit helper (wired to moduleAccess.REPORTS). */
+export function canEditReports(user: SessionUser): boolean {
+  if (!user || isAlumniRole(user)) return false;
+  if (user.tier === 1) return true;
+  const editOverride = resolveModuleEditOverride(user, 'REPORTS');
+  if (editOverride === 'NONE') return false;
+  if (editOverride === 'ALL') return true;
+  return isBaseLeadership(user) || isCentreHead(user) || isAdvisor(user) || hasCapability(user, 'RATING_EDIT_ANY');
+}
+
+/** Visiting Card module helper (wired to moduleAccess.VISITING_CARD & VISITING_CARD_ACCESS). */
+export function canManageVisitingCards(user: SessionUser): boolean {
+  if (!user || isAlumniRole(user)) return false;
+  if (user.tier === 1) return true;
+  const viewOverride = resolveModuleViewOverride(user, 'VISITING_CARD');
+  const editOverride = resolveModuleEditOverride(user, 'VISITING_CARD');
+  if (viewOverride === 'NONE' || editOverride === 'NONE') return false;
+  if (viewOverride === 'ALL' || editOverride === 'ALL') return true;
+  return isCentreHead(user) || isFaculty(user) || isStandingGuestDirectoryMember(user) || hasCapability(user, 'VISITING_CARD_ACCESS');
+}
+
+/** Approvals Queue module helper (wired to moduleAccess.APPROVALS). */
+export function canAccessApprovalsQueue(user: SessionUser): boolean {
+  if (!user || isAlumniRole(user)) return false;
+  if (user.tier === 1) return true;
+  const viewOverride = resolveModuleViewOverride(user, 'APPROVALS');
+  if (viewOverride === 'NONE') return false;
+  if (viewOverride === 'ALL' || viewOverride === 'OWN') return true;
+  return isCentreHead(user) || isAdvisor(user) || isEventsHeadGgCampus(user) || isHeadRole(user) || isExecutiveRole(user);
+}
+
+/** Procurement module view helper (wired to moduleAccess.PROCUREMENT). Approval stays locked to Centre Head & Advisor. */
+export function canViewProcurementModule(user: SessionUser): boolean {
+  if (!user || isAlumniRole(user)) return false;
+  if (user.tier === 1) return true;
+  const viewOverride = resolveModuleViewOverride(user, 'PROCUREMENT');
+  if (viewOverride === 'NONE') return false;
+  return true;
+}
+
+/** Procurement submission helper (wired to moduleAccess.PROCUREMENT). Edit 'NONE' makes it view-only. */
+export function canSubmitProcurementRequest(user: SessionUser): boolean {
+  if (!user || isAlumniRole(user)) return false;
+  if (user.tier === 1) return true;
+  const editOverride = resolveModuleEditOverride(user, 'PROCUREMENT');
+  if (editOverride === 'NONE') return false;
+  return true;
 }
 
 /**

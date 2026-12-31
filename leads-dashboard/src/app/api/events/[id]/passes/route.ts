@@ -2,12 +2,14 @@ import { NextResponse } from 'next/server';
 import { readCollection, mutateCollection } from '@/lib/server-db';
 import { requireSession } from '@/lib/session';
 import { apiError } from '@/lib/api-error';
-import { EventPassItem, mergeAttendance } from '@/lib/local-data';
+import { EventPassItem, PassAttendanceRecord, getPassValidDays, mergeAttendance } from '@/lib/local-data';
 import { getAppBaseUrl } from '@/lib/app-url';
 import { syncEditedWalletPass, WalletSyncAction } from '@/lib/wallet/pass-cache';
 import { isPassArchived, PASS_RETENTION_DAYS } from '@/lib/pass-retention';
 import { gateEventPassAction } from '@/lib/approval-gate';
 import { markPassPending, submitPassApproval, PASS_SYSTEM_KEYS } from '@/lib/event-pass-approvals';
+import { getAccessLevelSettingsServer } from '@/lib/permissions-server';
+import { canScanOrCheckInPass, canCancelEventPass, todayIsoIST } from '@/lib/event-pass-permissions';
 
 /** Edits to these fields change what the wallet pass shows; check-ins, email tracking etc. must not touch the wallet. */
 const WALLET_RELEVANT_KEYS = new Set([
@@ -108,6 +110,14 @@ export async function PATCH(
     for (const k of ['approvalStatus', 'pendingChanges', 'submittedBy', 'submittedByEmail', 'approvalPolicyName', 'approverName']) delete (updates as any)[k];
 
     // Only real edits are gated; scanner check-ins, email tracking and wallet bookkeeping stay open to their own flows.
+    const settings = await getAccessLevelSettingsServer();
+    if (updates.status === 'Cancelled' && !canCancelEventPass(sessionUser, settings)) {
+      return NextResponse.json({ error: "You don't have permission to cancel event passes." }, { status: 403 });
+    }
+    if (updates.status === 'Checked In' && !canScanOrCheckInPass(sessionUser, settings)) {
+      return NextResponse.json({ error: "You don't have permission to check in event passes." }, { status: 403 });
+    }
+
     const editKeys = Object.keys(updates).filter((k) => !PASS_SYSTEM_KEYS.has(k));
     if (editKeys.length > 0) {
       const gate = await gateEventPassAction(sessionUser, 'edit');
@@ -214,13 +224,18 @@ export async function PATCH(
   }
 }
 
-/** Verify QR Token / Serial lookup */
+/** Verify QR Token / Serial lookup and auto check-in on valid scan for dated passes */
 export async function PUT(
   request: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await requireSession(request);
+    const sessionUser = await requireSession(request);
+    const settings = await getAccessLevelSettingsServer();
+    if (!canScanOrCheckInPass(sessionUser, settings)) {
+      return NextResponse.json({ error: "You don't have permission to scan event passes." }, { status: 403 });
+    }
+
     const { query } = await request.json(); // query can be raw QR payload string or serialNumber
     if (!query) {
       return NextResponse.json({ error: 'Verification query is required' }, { status: 400 });
@@ -283,13 +298,122 @@ export async function PUT(
       );
     }
 
+    // Pass still awaiting approval: do NOT check in
+    if (matched.approvalStatus === 'pending_create') {
+      return NextResponse.json({
+        valid: false,
+        pendingApproval: true,
+        pass: matched,
+        status: matched.status,
+        reason: 'Contact supervisor — this pass is still awaiting approval.',
+      });
+    }
+
+    // Cancelled pass: do NOT check in
+    if (matched.status === 'Cancelled') {
+      return NextResponse.json({
+        valid: true,
+        pass: matched,
+        status: matched.status,
+        isCancelled: true,
+        isAlreadyCheckedIn: (matched.attendance || []).length > 0,
+        attendance: matched.attendance || [],
+        autoCheckedIn: false,
+        reason: 'This pass has been cancelled — do not admit.',
+      });
+    }
+
+    const validDays = getPassValidDays(matched);
+    // Passes with no dates (Day 1, 2, 3): cannot infer the day from the scan, keep day buttons
+    if (validDays.length === 0) {
+      return NextResponse.json({
+        valid: true,
+        pass: matched,
+        status: matched.status,
+        needsDaySelection: true,
+        autoCheckedIn: false,
+        isAlreadyCheckedIn: (matched.attendance || []).length > 0,
+        isCancelled: false,
+        attendance: matched.attendance || [],
+      });
+    }
+
+    const today = todayIsoIST();
+    if (!validDays.includes(today)) {
+      return NextResponse.json({
+        valid: true,
+        pass: matched,
+        status: matched.status,
+        isWrongDay: true,
+        autoCheckedIn: false,
+        isAlreadyCheckedIn: (matched.attendance || []).length > 0,
+        isCancelled: false,
+        attendance: matched.attendance || [],
+        reason: `Not valid today (valid: ${validDays.join(', ')}).`,
+      });
+    }
+
+    const attendedToday = (matched.attendance || []).some(
+      (a) => a.day.toLowerCase() === today.toLowerCase()
+    );
+    if (attendedToday) {
+      return NextResponse.json({
+        valid: true,
+        pass: matched,
+        status: matched.status,
+        alreadyCheckedInToday: true,
+        autoCheckedIn: false,
+        isAlreadyCheckedIn: true,
+        isCancelled: false,
+        attendance: matched.attendance || [],
+        reason: 'Already checked in today.',
+      });
+    }
+
+    // Valid for today and not yet checked in -> automatically check in on the server!
+    let checkedInPass: EventPassItem | null = null;
+    await mutateCollection<EventPassItem>('event_passes', (current = []) => {
+      const idx = current.findIndex((p) => p.id === matched.id);
+      if (idx === -1) return current;
+      const existing = current[idx];
+      if (existing.status === 'Cancelled' || existing.approvalStatus === 'pending_create') {
+        return current;
+      }
+      if ((existing.attendance || []).some((a) => a.day.toLowerCase() === today.toLowerCase())) {
+        checkedInPass = existing;
+        return current;
+      }
+      const now = new Date().toISOString();
+      const record: PassAttendanceRecord = {
+        day: today,
+        date: today,
+        timestamp: now,
+        scannedBy: sessionUser.name,
+        checkedInBy: sessionUser.name,
+      };
+      const merged: EventPassItem = {
+        ...existing,
+        status: 'Checked In',
+        checkedInAt: existing.checkedInAt || now,
+        checkedInBy: existing.checkedInBy || sessionUser.name,
+        attendance: mergeAttendance(existing.attendance, [record]),
+      };
+      const copy = [...current];
+      copy[idx] = merged;
+      checkedInPass = merged;
+      return copy;
+    });
+
+    const finalPass = checkedInPass || matched;
     return NextResponse.json({
       valid: true,
-      pass: matched,
-      status: matched.status,
-      isAlreadyCheckedIn: (matched.attendance || []).length > 0,
-      isCancelled: matched.status === 'Cancelled',
-      attendance: matched.attendance || [],
+      pass: finalPass,
+      status: finalPass.status,
+      autoCheckedIn: true,
+      checkedInDay: today,
+      isAlreadyCheckedIn: false,
+      isCancelled: false,
+      attendance: finalPass.attendance || [],
     });
   } catch (err: any) {
     return apiError(err, 'event-passes-verify', 500);

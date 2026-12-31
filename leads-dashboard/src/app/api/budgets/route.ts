@@ -25,14 +25,40 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Budget id and amount are required.' }, { status: 400 });
     }
 
+    let denied = false;
     const updated = await mutateCollection('budgets', (current) => {
       const idx = current.findIndex((b: any) => b.id === budget.id);
       if (idx >= 0) {
+        const existing = current[idx];
+        const isSubmitter = !!(
+          existing?.submittedByEmail &&
+          actor?.email &&
+          String(existing.submittedByEmail).toLowerCase() === String(actor.email).toLowerCase()
+        );
+        const triesSelfApprove = budget.status === 'Approved' && existing?.status !== 'Approved';
+        const triesApprovedAmount = 'approvedAmount' in budget && budget.approvedAmount !== existing?.approvedAmount;
+        if (isSubmitter && (triesSelfApprove || triesApprovedAmount)) {
+          denied = true;
+          return current;
+        }
         current[idx] = budget;
         return [...current];
       }
-      return [budget, ...current];
+      // New budget requests always start Pending with no approved amount.
+      const newBudget = { ...budget, status: 'Pending', centreHeadVerified: false };
+      delete newBudget.approvedAmount;
+      delete newBudget.decidedBy;
+      delete newBudget.decidedAt;
+      delete newBudget.centreHeadVerifiedBy;
+      delete newBudget.centreHeadVerifiedAt;
+      return [newBudget, ...current];
     });
+    if (denied) {
+      return NextResponse.json(
+        { error: 'You cannot approve your own budget or change its approved amount.' },
+        { status: 403 }
+      );
+    }
 
     const created = updated.find((b: any) => b.id === budget.id);
     return NextResponse.json(created, { status: 201 });

@@ -17,19 +17,35 @@ export async function PATCH(
     const updates = await request.json();
     const settings = await getAccessLevelSettingsServer();
 
-    // The approve/reject decision (status flipping to Approved/Rejected) is
+    // The approve/reject decision (status flipping to Approved/Rejected/Published) is
     // gated separately from a plain pre-approval edit by the author.
-    const isApprovalAction = updates.status === 'Approved' || updates.status === 'Rejected';
+    const existingAnnouncements = await readCollection<any>('announcements');
+    const existing = existingAnnouncements.find((a: any) => a.id === id);
+    const isOverride = await isRequesterOverrideApprover(
+      { id: existing?.authorId, email: existing?.authorEmail, name: existing?.authorName },
+      actor
+    );
+    const isApprover = canApproveAnnouncement(actor, settings) || isOverride;
+
+    const isApprovalAction =
+      updates.status === 'Approved' || updates.status === 'Rejected' || updates.status === 'Published';
     if (isApprovalAction) {
-      const existingAnnouncements = await readCollection<any>('announcements');
-      const existing = existingAnnouncements.find((a: any) => a.id === id);
-      const isOverride = await isRequesterOverrideApprover({ id: existing?.authorId, email: existing?.authorEmail, name: existing?.authorName }, actor);
-      if (!canApproveAnnouncement(actor, settings) && !isOverride) throw new ForbiddenError();
+      if (!isApprover) throw new ForbiddenError();
+      // Normalize legacy 'Published' to canonical 'Approved'
+      if (updates.status === 'Published') updates.status = 'Approved';
     } else {
-      const existingAnnouncements = await readCollection<any>('announcements');
-      const existing = existingAnnouncements.find((a: any) => a.id === id);
       const isAuthor = !!existing && actor.id === existing.authorId;
       if (!isAuthor && !canCreateAnnouncement(actor, settings)) throw new ForbiddenError();
+    }
+
+    // Never trust client-supplied approval bookkeeping or status bypasses from non-approvers
+    if (!isApprover) {
+      delete updates.status;
+      delete updates.approvedBy;
+      delete updates.approvedAt;
+      delete updates.rejectedBy;
+      delete updates.rejectedAt;
+      delete updates.emailSent;
     }
 
     let isNewlyApproved = false;

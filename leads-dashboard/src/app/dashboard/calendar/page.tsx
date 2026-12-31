@@ -4,14 +4,26 @@ import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { ChevronLeft, ChevronRight, CalendarDays, PartyPopper, ClipboardCheck } from 'lucide-react';
 import { getEvents, getTasks, getEffectiveEventStatus, formatEventDateRange, hasEventPlanningPhase, getEventSortTime, EventItem, TaskItem } from '@/lib/local-data';
-import { canViewEvent, canApprovePendingEvent } from '@/lib/permissions';
+import {
+  canViewEvent,
+  canApprovePendingEvent,
+  canViewAllTaskDeadlines,
+  canViewTaskExtended,
+  isFaculty,
+  isCoreCommitteeTier,
+  isAdvisoryBoard,
+  isAdvisor,
+} from '@/lib/permissions';
 
 export default function CalendarPage() {
   const [events, setEvents] = useState<EventItem[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [user, setUser] = useState<any>(null);
-  const [calendarDate, setCalendarDate] = useState(new Date(2026, 7, 1)); // Default August 2026
-  const [selectedDay, setSelectedDay] = useState<number | null>(10); // Default to 10th
+  const [calendarDate, setCalendarDate] = useState(() => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), 1);
+  });
+  const [selectedDay, setSelectedDay] = useState<number | null>(() => new Date().getDate());
 
   useEffect(() => {
     const refreshData = () => {
@@ -45,6 +57,30 @@ export default function CalendarPage() {
       return user?.tier === 1 || event.submittedByEmail === user?.email || canApprovePendingEvent(event, user);
     }
     return canViewEvent(event, user);
+  });
+
+  // Match Tasks page visibility rules: hide unapproved/rejected tasks;
+  // leadership, faculty, core committee, advisory board, and users with
+  // canViewAllTaskDeadlines see all; Training Associates see only their own.
+  const canSeeAllTaskDeadlines = !!(
+    user &&
+    (user.tier === 1 ||
+      canViewAllTaskDeadlines(user) ||
+      isFaculty(user) ||
+      isCoreCommitteeTier(user) ||
+      isAdvisoryBoard(user) ||
+      isAdvisor(user))
+  );
+  const visibleTasks = tasks.filter(t => {
+    if (
+      t.approvalStatus === 'pending_create' ||
+      t.approvalStatus === 'pending_edit' ||
+      t.approvalStatus === 'rejected'
+    ) {
+      return false;
+    }
+    if (canSeeAllTaskDeadlines) return true;
+    return canViewTaskExtended(t, user);
   });
 
   const handlePrevMonth = () => {
@@ -100,7 +136,7 @@ export default function CalendarPage() {
   // dueDate places it on the calendar the same way an event's startDate does.
   const getDayTasks = (day: number) => {
     const checkStr = `${calYear}-${String(calMonth + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-    return tasks.filter(t => t.status !== 'Completed' && t.dueDate === checkStr);
+    return visibleTasks.filter(t => t.status !== 'Completed' && t.dueDate === checkStr);
   };
 
   const upcomingEvents = [...visibleEvents]
@@ -113,7 +149,7 @@ export default function CalendarPage() {
     .slice(0, 6);
 
   const todayStr = new Date().toISOString().slice(0, 10);
-  const upcomingTaskDeadlines = [...tasks]
+  const upcomingTaskDeadlines = [...visibleTasks]
     .filter(t => t.status !== 'Completed' && t.dueDate >= todayStr)
     .sort((a, b) => a.dueDate.localeCompare(b.dueDate))
     .slice(0, 6);

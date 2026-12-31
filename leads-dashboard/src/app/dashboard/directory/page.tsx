@@ -69,6 +69,8 @@ import { ConfirmModal } from '@/components/ui/confirm-modal';
 import { StudentProfileModal } from '@/components/student-profile-modal';
 import { RequestApprovalModal } from '@/components/request-approval-modal';
 import { canViewFullDirectory, canEditDirectory, canAddMember, getMemberApprovalRequirement, canApprovePendingMember, canEditMemberRecordRow, isRestrictedDirectoryEditor, isCentreHead, canExportEventDetails, canViewHiddenAccounts, canSetMemberPassword, isKayomarzPavri } from '@/lib/permissions';
+import { filterMembers, getMemberFilterOptions } from '@/lib/member-filters';
+import { isTargetHighPrivilegeRole, isTargetSuperUserLevel } from '@/lib/member-guard';
 
 const capitalizeFirstLetter = (value: string) =>
   value.length > 0 ? value.charAt(0).toUpperCase() + value.slice(1) : value;
@@ -99,6 +101,18 @@ export default function DirectoryPage() {
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [isSettingPassword, setIsSettingPassword] = useState(false);
   const [setPasswordError, setSetPasswordError] = useState('');
+  const [demoteSuperUserConfirm, setDemoteSuperUserConfirm] = useState<{
+    memberName: string;
+    targetRole: string;
+    targetTier: number;
+    remainingSuperUsers: string[];
+    onProceed: () => void;
+  } | null>(null);
+  const [demoteConfirmText, setDemoteConfirmText] = useState('');
+  const [highPrivilegeConfirm, setHighPrivilegeConfirm] = useState<{
+    message: string;
+    onProceed: () => void;
+  } | null>(null);
   const [selectedStudentForProfile, setSelectedStudentForProfile] = useState<string | null>(null);
   const [selectedMemberForProfile, setSelectedMemberForProfile] = useState<Member | null>(null);
   const [rejectingMemberId, setRejectingMemberId] = useState<string | null>(null);
@@ -431,7 +445,7 @@ export default function DirectoryPage() {
 
   const handleAdminSetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activationModalData || !adminPasswordInput.trim() || adminPasswordInput.length < 4) return;
+    if (!activationModalData || !adminPasswordInput.trim() || adminPasswordInput.length < 8) return;
     setIsAdminSettingPassword(true);
     setAdminPasswordSuccessMsg('');
     try {
@@ -684,47 +698,87 @@ export default function DirectoryPage() {
     const finalApproverOverrideId = canAssignReportingManager ? (editApproverOverrideId || undefined) : editingMember.approverOverrideId;
     const approverOverrideChanged = canAssignReportingManager && (finalApproverOverrideId || '') !== (editingMember.approverOverrideId || '');
 
-    updateMember(editingMember.id, {
-      name: editName.trim(),
-      email: editEmail.toLowerCase().trim(),
-      role: finalRole,
-      tier: finalTier,
-      division: editDivision,
-      department: derived.department,
-      program: editProgram.trim() || undefined,
-      memberCampus: editMemberCampus,
-      batch: editDivision === 'Alumni' ? editBatch.trim() : undefined,
-      phone: editPhone.trim() || undefined,
-      ...(canAssignReportingManager ? { approverOverrideId: finalApproverOverrideId } : {}),
-      // A restricted (non-admin) editor spends their one-time edit the moment
-      // they save — a full admin can keep editing the same record anytime.
-      ...(isRestrictedDirectoryEditor(user) ? { selfEditUsedAt: new Date().toISOString() } : {}),
-    }, user?.name || 'Admin');
-
-    if (tierChanged) {
-      logAuditEvent(
-        'MEMBER_ACCESS_LEVEL_CHANGED',
-        user?.name || 'Admin',
-        `Changed ${editName.trim()}'s access tier from ${editingMember.tier} to ${finalTier}`,
-        user?.email
-      );
+    if (!isSuperUser && isTargetSuperUserLevel(finalTier, finalRole)) {
+      triggerError('Only a Super User can grant Super User level.');
+      return;
     }
 
-    if (approverOverrideChanged) {
-      const targetName = members.find(m => m.id === finalApproverOverrideId)?.name;
-      logAuditEvent(
-        'MEMBER_APPROVER_OVERRIDE_CHANGED',
-        user?.name || 'Admin',
-        targetName
-          ? `Assigned ${targetName} as manual approval override for ${editName.trim()}`
-          : `Cleared manual approval override for ${editName.trim()}`,
-        user?.email
-      );
+    const executeUpdate = () => {
+      updateMember(editingMember.id, {
+        name: editName.trim(),
+        email: editEmail.toLowerCase().trim(),
+        role: finalRole,
+        tier: finalTier,
+        division: editDivision,
+        department: derived.department,
+        program: editProgram.trim() || undefined,
+        memberCampus: editMemberCampus,
+        batch: editDivision === 'Alumni' ? editBatch.trim() : undefined,
+        phone: editPhone.trim() || undefined,
+        ...(canAssignReportingManager ? { approverOverrideId: finalApproverOverrideId } : {}),
+        // A restricted (non-admin) editor spends their one-time edit the moment
+        // they save — a full admin can keep editing the same record anytime.
+        ...(isRestrictedDirectoryEditor(user) ? { selfEditUsedAt: new Date().toISOString() } : {}),
+      }, user?.name || 'Admin');
+
+      if (tierChanged) {
+        logAuditEvent(
+          'MEMBER_ACCESS_LEVEL_CHANGED',
+          user?.name || 'Admin',
+          `Changed ${editName.trim()}'s access tier from ${editingMember.tier} to ${finalTier}`,
+          user?.email
+        );
+      }
+
+      if (approverOverrideChanged) {
+        const targetName = members.find(m => m.id === finalApproverOverrideId)?.name;
+        logAuditEvent(
+          'MEMBER_APPROVER_OVERRIDE_CHANGED',
+          user?.name || 'Admin',
+          targetName
+            ? `Assigned ${targetName} as manual approval override for ${editName.trim()}`
+            : `Cleared manual approval override for ${editName.trim()}`,
+          user?.email
+        );
+      }
+
+      setEditingMember(null);
+      setMembers(getMembers());
+      triggerSuccess('Member details and division updated.');
+    };
+
+    // Demoting ANY Super User (including Kayomarz's own account) requires explicit
+    // warning showing the target role and remaining Super Users, plus typing to confirm.
+    const wasSuperUser = editingMember.tier === 1 || isTargetSuperUserLevel(undefined, editingMember.role);
+    if (wasSuperUser && finalTier !== 1) {
+      const remainingSuperUsers = currentMembers
+        .filter(m => m.id !== editingMember.id && m.status !== 'Terminated' && (m.tier === 1 || isTargetSuperUserLevel(undefined, m.role)))
+        .map(m => `${m.name} (${m.email})`);
+      setDemoteConfirmText('');
+      setDemoteSuperUserConfirm({
+        memberName: editingMember.name,
+        targetRole: finalRole,
+        targetTier: finalTier,
+        remainingSuperUsers,
+        onProceed: executeUpdate,
+      });
+      return;
     }
 
-    setEditingMember(null);
-    setMembers(getMembers());
-    triggerSuccess('Member details and division updated.');
+    // Warn before granting Centre Head or Advisor level.
+    const upgradingToHighPriv =
+      !isTargetHighPrivilegeRole(editingMember.tier, editingMember.role) &&
+      isTargetHighPrivilegeRole(finalTier, finalRole) &&
+      finalTier !== 1;
+    if (upgradingToHighPriv) {
+      setHighPrivilegeConfirm({
+        message: `Security risk: granting "${finalRole}" (Tier ${finalTier}) to ${editingMember.name} gives Centre Head / Advisor level access. Are you sure?`,
+        onProceed: executeUpdate,
+      });
+      return;
+    }
+
+    executeUpdate();
   };
 
   const handleDownloadTemplate = () => {
@@ -1077,8 +1131,8 @@ export default function DirectoryPage() {
   const handleConfirmSetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!setPasswordModalMember) return;
-    if (newPasswordValue.length < 4) {
-      setSetPasswordError('Password must be at least 4 characters long.');
+    if (newPasswordValue.length < 8) {
+      setSetPasswordError('Password must be at least 8 characters long.');
       return;
     }
     setIsSettingPassword(true);
@@ -1133,13 +1187,7 @@ export default function DirectoryPage() {
     return true;
   });
 
-  const departmentOptions = Array.from(
-    new Set(visibleMembers.map(m => (m.department || '').trim()).filter(Boolean))
-  ).sort((a, b) => a.localeCompare(b));
-
-  const programOptions = Array.from(
-    new Set(visibleMembers.map(m => (m.program || '').trim()).filter(Boolean))
-  ).sort((a, b) => a.localeCompare(b));
+  const { departments: departmentOptions, programs: programOptions } = getMemberFilterOptions(visibleMembers);
 
   const hasActiveFilters =
     searchQuery.trim() !== '' ||
@@ -1159,49 +1207,15 @@ export default function DirectoryPage() {
     setCurrentPage(1);
   };
 
-  // Filter members list based on division tab, structured filters, and search query
-  const filteredMembers = visibleMembers
-    .filter(m => {
-      if (selectedDivision === 'TERMINATED') {
-        if (m.status !== 'Terminated') return false;
-      } else if (selectedDivision === 'PENDING_CREDENTIALS') {
-        if (m.status === 'Terminated' || m.approvalStatus === 'pending_create' || m.approvalStatus === 'rejected') return false;
-        if (!(!m.hasPassword || m.mustSetupPassword)) return false;
-      } else if (selectedDivision !== 'ALL' && m.division !== selectedDivision) {
-        return false;
-      }
-
-      if (campusFilter !== 'ALL' && (m.memberCampus || 'GG Campus') !== campusFilter) {
-        return false;
-      }
-      if (departmentFilter !== 'ALL' && (m.department || '').trim() !== departmentFilter) {
-        return false;
-      }
-      if (programFilter !== 'ALL' && (m.program || '').trim() !== programFilter) {
-        return false;
-      }
-      if (statusFilter === 'ACTIVE') {
-        if (m.status === 'Terminated' || !m.hasPassword || m.mustSetupPassword) return false;
-      } else if (statusFilter === 'PENDING_CREDENTIALS') {
-        if (m.status === 'Terminated' || m.approvalStatus === 'pending_create' || m.approvalStatus === 'rejected') return false;
-        if (!(!m.hasPassword || m.mustSetupPassword)) return false;
-      } else if (statusFilter === 'TERMINATED') {
-        if (m.status !== 'Terminated') return false;
-      }
-
-      const q = searchQuery.trim().toLowerCase();
-      if (!q) return true;
-      return (
-        (m.name || '').toLowerCase().includes(q) ||
-        (m.email || '').toLowerCase().includes(q) ||
-        (m.role || '').toLowerCase().includes(q) ||
-        (m.division || '').toLowerCase().includes(q) ||
-        (m.department || '').toLowerCase().includes(q) ||
-        (m.program || '').toLowerCase().includes(q) ||
-        (m.batch || '').toLowerCase().includes(q) ||
-        (m.memberCampus || 'GG Campus').toLowerCase().includes(q)
-      );
-    })
+  // Filter members list using shared helper (also reused by Mail Merge)
+  const filteredMembers = filterMembers(visibleMembers, {
+    search: searchQuery,
+    division: selectedDivision,
+    campus: campusFilter,
+    department: departmentFilter,
+    program: programFilter,
+    status: statusFilter,
+  })
     .sort((a, b) => {
       let aVal = a[sortField] ?? '';
       let bVal = b[sortField] ?? '';
@@ -3266,7 +3280,7 @@ export default function DirectoryPage() {
                   <input
                     type={showNewPassword ? 'text' : 'password'}
                     required
-                    minLength={4}
+                    minLength={8}
                     autoFocus
                     value={newPasswordValue}
                     onChange={(e) => setNewPasswordValue(e.target.value)}
@@ -3487,12 +3501,12 @@ export default function DirectoryPage() {
                   type="text"
                   value={adminPasswordInput}
                   onChange={(e) => setAdminPasswordInput(e.target.value)}
-                  placeholder="Enter temporary password (min 4 chars)"
+                  placeholder="Enter temporary password (min 8 chars)"
                   className="w-full px-3 py-2 bg-theme-background/60 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-accent"
                 />
                 <button
                   type="submit"
-                  disabled={isAdminSettingPassword || adminPasswordInput.length < 4}
+                  disabled={isAdminSettingPassword || adminPasswordInput.length < 8}
                   className="px-3.5 py-2 bg-warning hover:bg-warning/90 text-black font-bold rounded-xl text-xs transition-all shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isAdminSettingPassword ? 'Setting...' : 'Set Password'}
@@ -3636,6 +3650,80 @@ export default function DirectoryPage() {
           </div>
         );
       })()}
+
+      {/* Demote Super User Confirmation Modal (applies to every Super User) */}
+      {demoteSuperUserConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md bg-theme-card border border-danger/40 rounded-2xl p-6 shadow-2xl space-y-4">
+            <h3 className="text-base font-bold text-danger">Confirm Super User Demotion</h3>
+            <p className="text-xs text-theme-text-secondary">
+              You are about to demote <strong className="text-theme-text-primary">{demoteSuperUserConfirm.memberName}</strong> from <strong className="text-theme-text-primary">Super User</strong> to <strong className="text-theme-text-primary">{demoteSuperUserConfirm.targetRole} (Tier {demoteSuperUserConfirm.targetTier})</strong>. Another Super User will be required to promote them back.
+            </p>
+            <div className="p-3 bg-theme-background/60 border border-theme-card-border rounded-xl text-xs space-y-1">
+              <div className="font-semibold text-theme-text-primary">Remaining active Super Users:</div>
+              {demoteSuperUserConfirm.remainingSuperUsers.length === 0 ? (
+                <div className="text-danger font-semibold">None — this action cannot proceed (system must keep at least 1 active Super User).</div>
+              ) : (
+                <ul className="list-disc pl-4 text-theme-text-secondary">
+                  {demoteSuperUserConfirm.remainingSuperUsers.map((s) => (
+                    <li key={s}>{s}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[11px] font-medium text-theme-text-secondary">
+                Type <strong>DEMOTE</strong> to confirm
+              </label>
+              <input
+                type="text"
+                value={demoteConfirmText}
+                onChange={(e) => setDemoteConfirmText(e.target.value)}
+                placeholder="DEMOTE"
+                className="w-full px-3 py-2 bg-theme-background/60 border border-theme-card-border rounded-xl text-xs text-theme-text-primary focus:outline-none focus:border-danger"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDemoteSuperUserConfirm(null)}
+                className="px-4 py-2 bg-theme-border/30 hover:bg-theme-border/50 text-theme-text-primary text-xs font-semibold rounded-xl cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={demoteConfirmText.trim().toUpperCase() !== 'DEMOTE' || demoteSuperUserConfirm.remainingSuperUsers.length === 0}
+                onClick={() => {
+                  const fn = demoteSuperUserConfirm.onProceed;
+                  setDemoteSuperUserConfirm(null);
+                  fn();
+                }}
+                className="px-4 py-2 bg-danger hover:bg-danger/90 text-white text-xs font-semibold rounded-xl cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                Confirm Demotion
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* High-Privilege (Centre Head / Advisor) Confirmation Modal */}
+      {highPrivilegeConfirm && (
+        <ConfirmModal
+          isOpen={true}
+          title="Security Risk Warning"
+          message={highPrivilegeConfirm.message}
+          confirmLabel="Yes, Grant Access"
+          variant="warning"
+          onConfirm={() => {
+            const fn = highPrivilegeConfirm.onProceed;
+            setHighPrivilegeConfirm(null);
+            fn();
+          }}
+          onCancel={() => setHighPrivilegeConfirm(null)}
+        />
+      )}
 
     </div>
   );

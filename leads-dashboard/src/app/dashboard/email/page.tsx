@@ -48,7 +48,12 @@ type ExtendedEmailSettings = EmailSettings & {
   sendDelayMinutes?: number;
   pacingMs?: number;
 };
-type ExtendedEmailLog = EmailLog & { batchName?: string };
+type ExtendedEmailLog = EmailLog & {
+  batchName?: string;
+  attemptCount?: number;
+  needsManualCheck?: boolean;
+  nextRetryAt?: string;
+};
 import { canManageEmailSettings } from '@/lib/permissions';
 import { ConfirmModal } from '@/components/ui/confirm-modal';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -133,7 +138,7 @@ export default function EmailManagementPage() {
     fromEmail: 'leads@msruas.ac.in',
     replyTo: 'leads@msruas.ac.in',
     sendDelayMinutes: 10,
-    pacingMs: 0,
+    pacingMs: 2000,
   });
   const [showPassword, setShowPassword] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
@@ -478,6 +483,7 @@ export default function EmailManagementPage() {
 
   const handleBatchAction = async (action: 'send_batch' | 'cancel_batch', batchName: string) => {
     setIsFlushingQueue(`${action}:${batchName}`);
+    if (action === 'cancel_batch') setIsCancellingQueue(`batch:${batchName}`);
     try {
       const res = await fetch('/api/email/queue', {
         method: 'POST',
@@ -486,7 +492,13 @@ export default function EmailManagementPage() {
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        triggerToast('success', data.message || (action === 'send_batch' ? `Dispatched batch "${batchName}".` : `Cancelled batch "${batchName}".`));
+        triggerToast(
+          'success',
+          data.message ||
+            (action === 'send_batch'
+              ? `Started sending batch "${batchName}" in the background.`
+              : `Cancelled ${data.count ?? 0} queued email(s) in batch "${batchName}".`)
+        );
         fetchQueues();
         fetchLogs();
       } else {
@@ -496,6 +508,7 @@ export default function EmailManagementPage() {
       triggerToast('error', err?.message || 'Error updating batch.');
     } finally {
       setIsFlushingQueue(null);
+      if (action === 'cancel_batch') setIsCancellingQueue(null);
     }
   };
 
@@ -1096,18 +1109,38 @@ export default function EmailManagementPage() {
                   {filteredLogs.map(log => (
                     <tr key={log.id} className="hover:bg-theme-border/10 transition-colors">
                       <td className="p-3.5">
-                        <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold inline-flex items-center gap-1 ${
-                          log.status === 'SENT' 
-                            ? 'bg-success/15 text-success border border-success/20' 
-                            : log.status === 'BUFFERED'
-                            ? 'bg-amber-500/15 text-amber-400 border border-amber-500/25'
-                            : log.status === 'CANCELLED'
-                            ? 'bg-theme-border/30 text-theme-text-secondary border border-theme-border/40'
-                            : 'bg-danger/15 text-danger border border-danger/20'
-                        }`}>
-                          {log.status === 'BUFFERED' && <Clock className="h-2.5 w-2.5 animate-spin" />}
-                          {log.status === 'SENT' ? 'DELIVERED / SENT' : log.status === 'BUFFERED' ? 'BUFFERED (10-MIN HOLD)' : log.status === 'CANCELLED' ? 'CANCELLED' : 'FAILED'}
-                        </span>
+                        <div className="flex flex-col gap-1 items-start">
+                          <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold inline-flex items-center gap-1 ${
+                            log.status === 'SENT' 
+                              ? 'bg-success/15 text-success border border-success/20' 
+                              : log.status === 'BUFFERED'
+                              ? 'bg-amber-500/15 text-amber-400 border border-amber-500/25'
+                              : log.status === 'CANCELLED'
+                              ? 'bg-theme-border/30 text-theme-text-secondary border border-theme-border/40'
+                              : 'bg-danger/15 text-danger border border-danger/20'
+                          }`}>
+                            {log.status === 'BUFFERED' && <Clock className="h-2.5 w-2.5 animate-spin" />}
+                            {log.status === 'SENT'
+                              ? 'DELIVERED / SENT'
+                              : log.status === 'BUFFERED'
+                              ? ((log as ExtendedEmailLog).nextRetryAt ? 'RETRY SCHEDULED' : 'BUFFERED')
+                              : log.status === 'CANCELLED'
+                              ? 'Deleted from queue'
+                              : (log as ExtendedEmailLog).needsManualCheck
+                              ? 'Check before resending'
+                              : 'FAILED'}
+                          </span>
+                          {((log as ExtendedEmailLog).attemptCount ?? 0) > 1 && (
+                            <span className="text-[10px] text-theme-text-secondary">
+                              Attempts: {(log as ExtendedEmailLog).attemptCount}
+                            </span>
+                          )}
+                          {log.status === 'FAILED' && log.errorMessage && (
+                            <span className="text-[10px] text-danger/90 max-w-[200px] truncate" title={log.errorMessage}>
+                              {log.errorMessage}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="p-3.5 font-semibold text-theme-text-primary">{log.to}</td>
                       <td className="p-3.5 max-w-xs truncate font-medium">{log.subject}</td>
@@ -1203,7 +1236,7 @@ export default function EmailManagementPage() {
                     className="px-3 py-1.5 bg-danger/15 hover:bg-danger/25 text-danger border border-danger/30 text-xs font-semibold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 shrink-0 disabled:opacity-50"
                   >
                     <X className="h-3.5 w-3.5" />
-                    Cancel All Queues
+                    {isCancellingQueue === 'ALL' ? 'Cancelling...' : 'Cancel All Queues'}
                   </button>
 
                   <button
@@ -1301,7 +1334,7 @@ export default function EmailManagementPage() {
                             disabled={Boolean(isFlushingQueue)}
                             className="px-2 py-0.5 bg-danger/15 hover:bg-danger/25 text-danger border border-danger/30 rounded-md font-bold cursor-pointer disabled:opacity-50"
                           >
-                            Cancel Batch
+                            {isCancellingQueue === `batch:${bName}` ? 'Cancelling...' : 'Cancel Batch'}
                           </button>
                         </div>
                       ))}
@@ -2341,11 +2374,23 @@ export default function EmailManagementPage() {
                     selectedLog.status === 'CANCELLED' ? 'text-theme-text-secondary line-through' :
                     'text-danger'
                   }`}>
-                    {selectedLog.status === 'SENT' ? 'SENT / DELIVERED' :
-                     selectedLog.status === 'BUFFERED' ? 'BUFFERED (10-MIN QUIET HOLD)' :
-                     selectedLog.status === 'CANCELLED' ? 'CANCELLED / DISCARDED' : 'FAILED'}
+                    {selectedLog.status === 'SENT'
+                      ? 'SENT / DELIVERED'
+                      : selectedLog.status === 'BUFFERED'
+                      ? ((selectedLog as ExtendedEmailLog).nextRetryAt ? 'RETRY SCHEDULED' : 'BUFFERED')
+                      : selectedLog.status === 'CANCELLED'
+                      ? 'Deleted from queue'
+                      : (selectedLog as ExtendedEmailLog).needsManualCheck
+                      ? 'FAILED — Check before resending'
+                      : 'FAILED'}
                   </span>
                 </div>
+                {((selectedLog as ExtendedEmailLog).attemptCount ?? 0) > 0 && (
+                  <div>
+                    <span className="text-[10px] text-theme-text-secondary block font-medium">Attempts:</span>
+                    <span className="font-mono text-theme-text-primary">{(selectedLog as ExtendedEmailLog).attemptCount}</span>
+                  </div>
+                )}
                 <div>
                   <span className="text-[10px] text-theme-text-secondary block font-medium">Category:</span>
                   <span className="font-semibold text-accent">{selectedLog.category}</span>

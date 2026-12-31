@@ -286,9 +286,19 @@ export interface EmailLog {
   isGreetingCard?: boolean;
   unsubscribeFooter?: boolean;
   attachmentsMeta?: Array<{ filename: string; contentType?: string; cid?: string }>;
-  /** Storage keys of the attachment files held while the email waits in the buffer (deleted once it is sent or cancelled). */
+  /** Storage keys of the per-recipient attachment files held while the email waits in the buffer (deleted once it is sent or cancelled). */
   attachmentKeys?: string[];
   attachmentFolder?: string;
+  /** IDs of shared batch attachments stored once in the `emailAttachments` collection. */
+  sharedAttachmentIds?: string[];
+  /** Number of SMTP delivery attempts made so far. */
+  attemptCount?: number;
+  /** ISO timestamp when the next automatic retry is scheduled (temporary failures only). */
+  nextRetryAt?: string;
+  /** True when the server may already have accepted the mail (e.g. drop after DATA) — do not auto-retry. */
+  needsManualCheck?: boolean;
+  /** Per-email pacing gap (ms) inherited from the batch. */
+  gapMs?: number;
   // Diagnostics for "shows SENT but never arrives" — a resolved sendMail()
   // only means the SMTP server ACCEPTED the message for delivery, not that
   // it reached the recipient's inbox. These surface what the server
@@ -296,6 +306,17 @@ export interface EmailLog {
   errorMessage?: string;       // set when the send itself threw (auth failure, connection refused, timeout, ...)
   smtpResponse?: string;       // the raw final SMTP response line, e.g. "250 2.0.0 OK ..."
   rejectedRecipients?: string[]; // addresses the SMTP server explicitly rejected, if any
+}
+
+export interface SharedEmailAttachmentRecord {
+  id: string;
+  storageKey: string;
+  folder: string;
+  filename: string;
+  contentType?: string;
+  cid?: string;
+  size?: number;
+  createdAt: string;
 }
 
 export interface SendEmailPayload {
@@ -323,6 +344,8 @@ export interface SendEmailPayload {
   unsubscribeFooter?: boolean;
   /** Optional batch grouping label for bulk sends / queue management. */
   batchName?: string;
+  /** Optional pacing gap (ms) for this email/batch. */
+  gapMs?: number;
   /** Optional explicit theme ID overriding category default. */
   themeId?: string;
   /** Optional per-send theme overrides. */
@@ -384,7 +407,7 @@ export const DEFAULT_EMAIL_SETTINGS: EmailSettings = {
   fromEmail: process.env.ANNOUNCEMENT_FROM_EMAIL || 'leads@msruas.ac.in',
   replyTo: process.env.ANNOUNCEMENT_FROM_EMAIL || 'leads@msruas.ac.in',
   sendDelayMinutes: 10,
-  pacingMs: 0,
+  pacingMs: 2000,
   updatedAt: new Date().toISOString(),
 };
 
@@ -441,10 +464,65 @@ export async function updateEmailSettings(settings: Partial<EmailSettings>, acto
   }
 
   await mutateCollection<EmailSettings>('emailSettings', () => [updated]);
+  invalidatePooledTransporter();
   return updated;
 }
 
-async function buildTransporter(overrideSettings?: EmailSettings): Promise<{ transporter: Transporter; settings: EmailSettings; effectiveHost: string; effectivePort: number }> {
+const DEFAULT_PACING_GAP_MS = 2000; // 2s gap = max 30/min (Microsoft 365 SMTP limit)
+const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000]; // 1, 5, 15 minutes
+
+function emailSettingsPoolKey(settings: EmailSettings): string {
+  return JSON.stringify([
+    settings.provider,
+    settings.smtpHost,
+    settings.smtpPort,
+    settings.secure,
+    settings.authUser,
+    settings.authPass,
+    settings.fromEmail,
+    settings.heloHostname,
+    settings.dkimDomain,
+    settings.dkimSelector,
+    settings.dkimPrivateKey,
+  ]);
+}
+
+function invalidatePooledTransporter(): void {
+  const cached = globalForEmail.__leadsSmtpPool;
+  if (cached) {
+    try { cached.transporter.close(); } catch { /* already closed */ }
+    globalForEmail.__leadsSmtpPool = undefined;
+  }
+}
+
+async function getPooledTransporter(): Promise<{ transporter: Transporter; settings: EmailSettings; effectiveHost: string; effectivePort: number; pooled: boolean }> {
+  const settings = await getEmailSettings();
+  const key = emailSettingsPoolKey(settings);
+  const cached = globalForEmail.__leadsSmtpPool;
+  if (cached && cached.key === key) {
+    return {
+      transporter: cached.transporter,
+      settings,
+      effectiveHost: cached.effectiveHost,
+      effectivePort: cached.effectivePort,
+      pooled: true,
+    };
+  }
+  invalidatePooledTransporter();
+  const built = await buildTransporter(settings, { pool: settings.provider !== 'direct_send' });
+  globalForEmail.__leadsSmtpPool = {
+    key,
+    transporter: built.transporter,
+    effectiveHost: built.effectiveHost,
+    effectivePort: built.effectivePort,
+  };
+  return { ...built, pooled: true };
+}
+
+async function buildTransporter(
+  overrideSettings?: EmailSettings,
+  options?: { pool?: boolean }
+): Promise<{ transporter: Transporter; settings: EmailSettings; effectiveHost: string; effectivePort: number }> {
   const settings = overrideSettings || await getEmailSettings();
 
   const dkim = settings.dkimDomain && settings.dkimSelector && settings.dkimPrivateKey
@@ -501,12 +579,14 @@ async function buildTransporter(overrideSettings?: EmailSettings): Promise<{ tra
     auth = undefined;
   }
 
+  const usePool = options?.pool === true;
   const t = nodemailer.createTransport({
     host,
     port,
     secure,
     auth,
     dkim,
+    ...(usePool ? { pool: true, maxConnections: 1 } : {}),
     connectionTimeout: 8000,
     greetingTimeout: 8000,
     socketTimeout: 10000,
@@ -933,9 +1013,38 @@ const globalForEmail = globalThis as unknown as {
   __leadsBufferedEmails?: Map<string, BufferedEmailEntry>;
   __leadsSendingInProgress?: Set<string>;
   __leadsSweeperStarted?: boolean;
+  __leadsQueueMigrated?: boolean;
+  __leadsSmtpPool?: { key: string; transporter: Transporter; effectiveHost: string; effectivePort: number };
+  __leadsSerialState?: { chain: Promise<void>; lastSentAt: number };
 };
 const bufferedEmails: Map<string, BufferedEmailEntry> = (globalForEmail.__leadsBufferedEmails ??= new Map());
 const sendingInProgress: Set<string> = (globalForEmail.__leadsSendingInProgress ??= new Set());
+const serialState = (globalForEmail.__leadsSerialState ??= { chain: Promise.resolve(), lastSentAt: 0 });
+
+/**
+ * Single serial send queue across route chunks, sweeps, flushes, and retries.
+ * Enforces at least `gapMs` between the end of one non-urgent send and the start of the next.
+ */
+function enqueueSerialSend<T>(gapMs: number, fn: () => Promise<T>): Promise<T> {
+  const effectiveGap = Number.isFinite(gapMs) && gapMs >= 0 ? gapMs : DEFAULT_PACING_GAP_MS;
+  const run = async (): Promise<T> => {
+    if (effectiveGap > 0 && serialState.lastSentAt > 0) {
+      const waitMs = serialState.lastSentAt + effectiveGap - Date.now();
+      if (waitMs > 0) await sleep(waitMs);
+    }
+    try {
+      return await fn();
+    } finally {
+      serialState.lastSentAt = Date.now();
+    }
+  };
+  const result = serialState.chain.then(run, run);
+  serialState.chain = result.then(
+    () => undefined,
+    () => undefined
+  );
+  return result;
+}
 
 function ensureSweeperInterval(): void {
   if (globalForEmail.__leadsSweeperStarted || typeof setInterval === 'undefined') return;
@@ -957,22 +1066,61 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#039;');
 }
 
+function armQueueTimer(item: EmailLog, remainingMs: number): NodeJS.Timeout | null {
+  if (remainingMs > 2_147_483_647) return null; // avoid 32-bit setTimeout overflow
+  const timer = setTimeout(() => {
+    sendBufferedEmailNow(item.id).catch(err => {
+      console.error(`[email-service] Failed to dispatch scheduled buffered email ${item.id}:`, err);
+    });
+  }, Math.max(0, remainingMs));
+  if (timer.unref) timer.unref();
+  return timer;
+}
+
+/**
+ * One-time safe migration: any legacy `status === 'BUFFERED'` rows sitting in `emails`
+ * are copied into the dedicated `emailQueue` collection without deleting history.
+ */
+async function migrateLegacyBufferedEmails(): Promise<void> {
+  if (globalForEmail.__leadsQueueMigrated) return;
+  globalForEmail.__leadsQueueMigrated = true;
+  try {
+    const [logs, existingQueue] = await Promise.all([
+      readCollection<EmailLog>('emails'),
+      readCollection<EmailLog>('emailQueue'),
+    ]);
+    const queuedIds = new Set((existingQueue || []).map(q => q.id));
+    const legacy = (logs || []).filter(item => item.status === 'BUFFERED' && !queuedIds.has(item.id));
+    if (legacy.length > 0) {
+      await mutateCollection<EmailLog>('emailQueue', (current) => {
+        const cur = current || [];
+        const curIds = new Set(cur.map(c => c.id));
+        const toAdd = legacy.filter(l => !curIds.has(l.id));
+        return toAdd.length > 0 ? [...cur, ...toAdd] : cur;
+      });
+    }
+  } catch (err) {
+    globalForEmail.__leadsQueueMigrated = false;
+    console.error('[email-service] Failed to migrate legacy buffered emails to emailQueue:', err);
+  }
+}
+
 export async function sweepExpiredBufferedEmails(): Promise<number> {
   ensureSweeperInterval();
+  await migrateLegacyBufferedEmails();
   let dispatchedCount = 0;
   try {
-    const list = await readCollection<EmailLog>('emails');
-    const bufferedList = (list || []).filter(item => item.status === 'BUFFERED');
+    const bufferedList = (await readCollection<EmailLog>('emailQueue')) || [];
     if (bufferedList.length === 0) return 0;
 
     const now = Date.now();
     for (const item of bufferedList) {
+      if (item.status !== 'BUFFERED') continue;
       if (sendingInProgress.has(item.id)) continue;
       const untilMs = item.bufferedUntil ? new Date(item.bufferedUntil).getTime() : 0;
       const remainingMs = Math.max(0, untilMs - now);
 
       if (remainingMs === 0) {
-        // 10 minutes have elapsed! Trigger SMTP send immediately
         dispatchedCount++;
         const entry = bufferedEmails.get(item.id);
         if (entry?.timer) clearTimeout(entry.timer);
@@ -982,16 +1130,7 @@ export async function sweepExpiredBufferedEmails(): Promise<number> {
           console.error(`[email-service] Failed to dispatch matured buffered email ${item.id}:`, err);
         });
       } else if (!bufferedEmails.has(item.id)) {
-        // Re-arm timer if missing in memory (e.g. after server boot); skip >24.8d so 32-bit setTimeout never overflows
-        const timer = remainingMs <= 2_147_483_647
-          ? setTimeout(() => {
-              sendBufferedEmailNow(item.id).catch(err => {
-                console.error(`[email-service] Failed to dispatch scheduled buffered email ${item.id}:`, err);
-              });
-            }, remainingMs)
-          : null;
-        if (timer?.unref) timer.unref();
-
+        const timer = armQueueTimer(item, remainingMs);
         bufferedEmails.set(item.id, {
           id: item.id,
           payload: {
@@ -1001,6 +1140,7 @@ export async function sweepExpiredBufferedEmails(): Promise<number> {
             bodyHtml: item.bodyHtml,
             category: item.category,
             batchName: item.batchName,
+            gapMs: item.gapMs,
             themeId: item.themeId,
             themeOverrides: item.themeOverrides,
             isGreetingCard: item.isGreetingCard,
@@ -1009,12 +1149,12 @@ export async function sweepExpiredBufferedEmails(): Promise<number> {
           queuedAt: item.sentAt || new Date().toISOString(),
           bufferedUntil: item.bufferedUntil || new Date(now + remainingMs).toISOString(),
           timer,
-          persistedAttachments: item.attachmentKeys?.length || 0,
+          persistedAttachments: (item.attachmentKeys?.length || 0) + (item.sharedAttachmentIds?.length || 0),
         });
       }
     }
   } catch (err) {
-    console.error('[email-service] Failed to sweep buffered emails from DB:', err);
+    console.error('[email-service] Failed to sweep buffered emails from emailQueue:', err);
   }
   return dispatchedCount;
 }
@@ -1023,11 +1163,43 @@ export async function restoreBufferedQueue(): Promise<void> {
   await sweepExpiredBufferedEmails();
 }
 
+type SmtpFailureKind = 'TEMPORARY' | 'PERMANENT' | 'AMBIGUOUS';
+
+function classifySmtpFailure(err: any): SmtpFailureKind {
+  const raw = `${err?.message || ''} ${err?.response || ''}`;
+  const code = String(err?.code || '');
+  const command = String(err?.command || '').toUpperCase();
+  const responseCode = Number(err?.responseCode) || (() => {
+    const m = raw.match(/\b([45]\d{2})\b/);
+    return m ? Number(m[1]) : 0;
+  })();
+
+  // If the connection dropped or timed out during/after DATA, the server may have accepted the mail.
+  const isDrop = /ECONNRESET|ETIMEDOUT|ESOCKET|EPIPE|connection closed|unexpected close|socket close|timeout/i.test(code + ' ' + raw);
+  if ((command === 'DATA' && isDrop) || /after\s+DATA/i.test(raw)) {
+    return 'AMBIGUOUS';
+  }
+
+  // Never retry 5xx permanent rejections.
+  if (responseCode >= 500 && responseCode < 600) return 'PERMANENT';
+
+  // Retry 4xx temporary rejections (421, 432, 451, and other 4xx).
+  if (responseCode >= 400 && responseCode < 500) return 'TEMPORARY';
+
+  // Retry connection/network failures before DATA.
+  if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ESOCKET|EHOSTUNREACH|EPIPE|greeting/i.test(code + ' ' + raw)) {
+    return 'TEMPORARY';
+  }
+
+  return 'PERMANENT';
+}
+
 async function executeSmtpSend(payload: SendEmailPayload): Promise<{
   status: 'SENT' | 'FAILED';
   errorMessage?: string;
   smtpResponse?: string;
   rejectedRecipients?: string[];
+  failureKind?: SmtpFailureKind;
 }> {
   let finalBodyHtml = payload.bodyHtml || payload.bodyText;
   let finalBodyText = payload.bodyText;
@@ -1035,11 +1207,10 @@ async function executeSmtpSend(payload: SendEmailPayload): Promise<{
   let errorMessage: string | undefined;
   let smtpResponse: string | undefined;
   let rejectedRecipients: string[] | undefined;
+  let failureKind: SmtpFailureKind | undefined;
 
-  let transporter: Transporter | undefined;
   try {
-    const { transporter: t, settings } = await buildTransporter();
-    transporter = t;
+    const { transporter: t, settings } = await getPooledTransporter();
     const from = `${settings.fromName || 'LEADS Next Gen Centre'} <${settings.fromEmail || 'leads@msruas.ac.in'}>`;
     const domain = (settings.fromEmail || 'leadsnextgencentre.online').split('@')[1] || 'leadsnextgencentre.online';
     const messageId = `<${Date.now()}.${Math.random().toString(36).substring(2, 9)}@${domain}>`;
@@ -1087,6 +1258,7 @@ async function executeSmtpSend(payload: SendEmailPayload): Promise<{
       rejectedRecipients = rejectedList;
       if (!info.accepted || info.accepted.length === 0) {
         status = 'FAILED';
+        failureKind = 'PERMANENT';
         errorMessage = `SMTP server rejected all recipients: ${rejectedList.join(', ')}`;
       } else {
         status = 'SENT';
@@ -1095,15 +1267,20 @@ async function executeSmtpSend(payload: SendEmailPayload): Promise<{
       status = 'SENT';
     }
   } catch (err) {
+    failureKind = classifySmtpFailure(err);
     const provider = (await getEmailSettings()).provider;
-    errorMessage = diagnoseSmtpFailure(err, provider);
-    console.error(`[email-service] Failed to send to ${payload.to}:`, errorMessage);
-  } finally {
-    // A fresh transporter is built per send, so it must be released or its sockets leak until the mail host starts refusing us.
-    try { transporter?.close(); } catch { /* already closed */ }
+    const diagnosed = diagnoseSmtpFailure(err, provider);
+    errorMessage = failureKind === 'AMBIGUOUS'
+      ? `Check before resending — connection dropped after DATA and the server may have accepted this mail. ${diagnosed}`
+      : diagnosed;
+    // Reset pooled socket after transport/connection failure so next attempt gets a fresh connection.
+    if (failureKind === 'TEMPORARY' || failureKind === 'AMBIGUOUS') {
+      invalidatePooledTransporter();
+    }
+    console.error(`[email-service] Failed to send to ${payload.to} (${failureKind}):`, errorMessage);
   }
 
-  return { status, errorMessage, smtpResponse, rejectedRecipients };
+  return { status, errorMessage, smtpResponse, rejectedRecipients, failureKind };
 }
 
 /** Adds the blurred background (this send's choice, else the Email Settings default) to a finished e-mail. */
@@ -1219,10 +1396,13 @@ async function sendImmediateEmail(payload: SendEmailPayload): Promise<EmailLog> 
     to: payload.to,
     subject: payload.subject,
     bodyText: payload.bodyText,
-    bodyHtml,
+    // Drop bodyHtml once SENT to keep the history collection lean; keep it on FAILED for retry.
+    bodyHtml: result.status === 'SENT' ? '' : bodyHtml,
     category: payload.category,
     status: result.status,
     sentAt: new Date().toISOString(),
+    attemptCount: 1,
+    ...(result.failureKind === 'AMBIGUOUS' ? { needsManualCheck: true } : {}),
     ...(payload.batchName ? { batchName: payload.batchName } : {}),
     ...(payload.themeId ? { themeId: payload.themeId } : {}),
     ...(payload.themeOverrides ? { themeOverrides: payload.themeOverrides } : {}),
@@ -1249,8 +1429,8 @@ async function sendImmediateEmail(payload: SendEmailPayload): Promise<EmailLog> 
 
 const ATTACHMENT_CATEGORY = 'email-attachments';
 
-async function persistAttachments(payload: SendEmailPayload): Promise<{ keys: string[]; folder: string } | null> {
-  const files = (payload.attachments || []).filter((a) => a.content);
+async function persistAttachments(filesIn: EmailAttachment[] | undefined): Promise<{ keys: string[]; folder: string } | null> {
+  const files = (filesIn || []).filter((a) => a.content);
   if (files.length === 0) return null;
   const folder = crypto.randomBytes(16).toString('hex');
   try {
@@ -1267,48 +1447,412 @@ async function persistAttachments(payload: SendEmailPayload): Promise<{ keys: st
   }
 }
 
-async function loadPersistedAttachments(log: EmailLog): Promise<SendEmailPayload['attachments']> {
-  if (!log.attachmentKeys?.length) return undefined;
-  const out: NonNullable<SendEmailPayload['attachments']> = [];
-  for (let i = 0; i < log.attachmentKeys.length; i++) {
-    try {
-      out.push({
-        filename: log.attachmentsMeta?.[i]?.filename || `attachment-${i + 1}`,
-        contentType: log.attachmentsMeta?.[i]?.contentType,
-        cid: log.attachmentsMeta?.[i]?.cid,
-        content: await readStoredFile(log.attachmentKeys[i]),
+async function persistSharedAttachments(filesIn: EmailAttachment[] | undefined): Promise<SharedEmailAttachmentRecord[]> {
+  const files = (filesIn || []).filter((a) => a.content);
+  if (files.length === 0) return [];
+  const folder = `shared-${crypto.randomBytes(16).toString('hex')}`;
+  const records: SharedEmailAttachmentRecord[] = [];
+  const nowIso = new Date().toISOString();
+  try {
+    for (let i = 0; i < files.length; i++) {
+      const buf = Buffer.isBuffer(files[i].content) ? files[i].content : Buffer.from(String(files[i].content));
+      const saved = await saveBase64File(ATTACHMENT_CATEGORY, folder, i, files[i].filename, `data:application/octet-stream;base64,${buf.toString('base64')}`);
+      records.push({
+        id: `att-${Date.now()}-${i}-${crypto.randomBytes(4).toString('hex')}`,
+        storageKey: saved.storageKey,
+        folder,
+        filename: files[i].filename,
+        contentType: files[i].contentType,
+        ...(files[i].cid ? { cid: files[i].cid } : {}),
+        size: buf.length,
+        createdAt: nowIso,
       });
-    } catch (err) {
-      console.error(`[email-service] Attachment ${log.attachmentKeys[i]} could not be read for email ${log.id}:`, err);
+    }
+    await mutateCollection<SharedEmailAttachmentRecord>('emailAttachments', (cur) => [...(cur || []), ...records]);
+    return records;
+  } catch (err) {
+    console.error('[email-service] Failed to persist shared batch attachments:', err);
+    await deleteStoredFilesForRecord(ATTACHMENT_CATEGORY, folder).catch(() => {});
+    return [];
+  }
+}
+
+async function loadPersistedAttachments(log: EmailLog): Promise<SendEmailPayload['attachments']> {
+  const out: NonNullable<SendEmailPayload['attachments']> = [];
+  if (log.sharedAttachmentIds?.length) {
+    const sharedAll = (await readCollection<SharedEmailAttachmentRecord>('emailAttachments')) || [];
+    const byId = new Map(sharedAll.map((r) => [r.id, r]));
+    for (const sid of log.sharedAttachmentIds) {
+      const rec = byId.get(sid);
+      if (!rec) {
+        console.error(`[email-service] Shared attachment record ${sid} missing for email ${log.id}`);
+        continue;
+      }
+      try {
+        out.push({
+          filename: rec.filename,
+          contentType: rec.contentType,
+          ...(rec.cid ? { cid: rec.cid } : {}),
+          content: await readStoredFile(rec.storageKey),
+        });
+      } catch (err) {
+        console.error(`[email-service] Shared attachment ${rec.storageKey} could not be read for email ${log.id}:`, err);
+      }
     }
   }
-  return out;
+  if (log.attachmentKeys?.length) {
+    for (let i = 0; i < log.attachmentKeys.length; i++) {
+      try {
+        out.push({
+          filename: log.attachmentsMeta?.[i]?.filename || `attachment-${i + 1}`,
+          contentType: log.attachmentsMeta?.[i]?.contentType,
+          cid: log.attachmentsMeta?.[i]?.cid,
+          content: await readStoredFile(log.attachmentKeys[i]),
+        });
+      } catch (err) {
+        console.error(`[email-service] Attachment ${log.attachmentKeys[i]} could not be read for email ${log.id}:`, err);
+      }
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Deletes per-recipient attachment folders and any shared attachment records that are
+ * no longer referenced by ANY pending (`emailQueue`) or failed (`emails` with status FAILED) mail.
+ */
+async function cleanupUnreferencedAttachments(logsToCheck: EmailLog[]): Promise<void> {
+  if (logsToCheck.length === 0) return;
+  const candidateSharedIds = new Set<string>();
+  const foldersToDelete = new Set<string>();
+  for (const log of logsToCheck) {
+    if (log.attachmentFolder) foldersToDelete.add(log.attachmentFolder);
+    for (const sid of log.sharedAttachmentIds || []) candidateSharedIds.add(sid);
+  }
+
+  for (const folder of foldersToDelete) {
+    await deleteStoredFilesForRecord(ATTACHMENT_CATEGORY, folder).catch(() => {});
+  }
+
+  if (candidateSharedIds.size === 0) return;
+  const [queue, logs] = await Promise.all([
+    readCollection<EmailLog>('emailQueue'),
+    readCollection<EmailLog>('emails'),
+  ]);
+  const stillReferenced = new Set<string>();
+  for (const q of queue || []) {
+    if (q.status === 'BUFFERED') {
+      for (const sid of q.sharedAttachmentIds || []) stillReferenced.add(sid);
+    }
+  }
+  for (const l of logs || []) {
+    if (l.status === 'FAILED' || l.status === 'BUFFERED') {
+      for (const sid of l.sharedAttachmentIds || []) stillReferenced.add(sid);
+    }
+  }
+  const removableIds = Array.from(candidateSharedIds).filter((id) => !stillReferenced.has(id));
+  if (removableIds.length === 0) return;
+
+  const removedFolders = new Set<string>();
+  await mutateCollection<SharedEmailAttachmentRecord>('emailAttachments', (cur) => {
+    const list = cur || [];
+    const removeSet = new Set(removableIds);
+    return list.filter((rec) => {
+      if (removeSet.has(rec.id)) {
+        if (rec.folder) removedFolders.add(rec.folder);
+        return false;
+      }
+      return true;
+    });
+  });
+
+  // Delete a shared folder only if no remaining record in emailAttachments points to it.
+  if (removedFolders.size > 0) {
+    const remaining = (await readCollection<SharedEmailAttachmentRecord>('emailAttachments')) || [];
+    const activeFolders = new Set(remaining.map((r) => r.folder));
+    for (const folder of removedFolders) {
+      if (!activeFolders.has(folder)) {
+        await deleteStoredFilesForRecord(ATTACHMENT_CATEGORY, folder).catch(() => {});
+      }
+    }
+  }
 }
 
 async function discardPersistedAttachments(log: EmailLog): Promise<void> {
-  if (log.attachmentFolder) await deleteStoredFilesForRecord(ATTACHMENT_CATEGORY, log.attachmentFolder);
+  await cleanupUnreferencedAttachments([log]);
 }
 
-export async function sendBufferedEmailNow(id: string): Promise<EmailLog | null> {
+export async function sendBufferedEmailNow(id: string, options?: { gapMs?: number }): Promise<EmailLog | null> {
   if (sendingInProgress.has(id)) return null;
   sendingInProgress.add(id);
 
+  const entry = bufferedEmails.get(id);
+  if (entry?.timer) clearTimeout(entry.timer);
+  bufferedEmails.delete(id);
+
   try {
+    const settings = await getEmailSettings();
+    const configuredGap = Number(settings.pacingMs ?? DEFAULT_PACING_GAP_MS);
+    const effectiveGap = Math.max(
+      DEFAULT_PACING_GAP_MS,
+      options?.gapMs ?? entry?.payload?.gapMs ?? (Number.isFinite(configuredGap) ? configuredGap : DEFAULT_PACING_GAP_MS)
+    );
+
+    return await enqueueSerialSend(effectiveGap, async () => {
+      const queueRows = (await readCollection<EmailLog>('emailQueue')) || [];
+      let target = queueRows.find(l => l.id === id);
+      if (!target) {
+        const currentLogs = (await readCollection<EmailLog>('emails')) || [];
+        target = currentLogs.find(l => l.id === id);
+      }
+      if (!target || target.status === 'CANCELLED' || target.status === 'SENT') {
+        return null;
+      }
+
+      const payloadToSend: SendEmailPayload = entry?.payload || {
+        to: target.to,
+        subject: target.subject,
+        bodyText: target.bodyText,
+        bodyHtml: target.bodyHtml,
+        category: target.category,
+        batchName: target.batchName,
+        gapMs: target.gapMs,
+        themeId: target.themeId,
+        themeOverrides: target.themeOverrides,
+        isGreetingCard: target.isGreetingCard,
+        unsubscribeFooter: target.unsubscribeFooter,
+      };
+
+      const expectedAttachmentCount = (target.attachmentKeys?.length || 0) + (target.sharedAttachmentIds?.length || 0);
+      if (!payloadToSend.attachments?.length && expectedAttachmentCount > 0) {
+        payloadToSend.attachments = await loadPersistedAttachments(target);
+        if ((payloadToSend.attachments?.length || 0) < expectedAttachmentCount) {
+          const attemptCount = (target.attemptCount || 0) + 1;
+          const failed: EmailLog = {
+            ...target,
+            status: 'FAILED',
+            sentAt: new Date().toISOString(),
+            attemptCount,
+            errorMessage: 'One or more attachments could not be read, so the email was not sent without them.',
+          };
+          await mutateCollection<EmailLog>('emailQueue', (cur) => (cur || []).filter(item => item.id !== id));
+          await mutateCollection<EmailLog>('emails', (cur) => (cur || []).map(item => (item.id === id ? failed : item)));
+          return failed;
+        }
+      }
+
+      const sendResult = await executeSmtpSend(payloadToSend);
+      const attemptCount = (target.attemptCount || 0) + 1;
+      const nowIso = new Date().toISOString();
+
+      if (sendResult.status === 'SENT') {
+        // Drop bodyHtml once SENT to keep the history collection small.
+        const updatedLog: EmailLog = {
+          ...target,
+          status: 'SENT',
+          bodyHtml: '',
+          sentAt: nowIso,
+          attemptCount,
+          nextRetryAt: undefined,
+          needsManualCheck: false,
+          smtpResponse: sendResult.smtpResponse,
+          errorMessage: sendResult.errorMessage,
+          rejectedRecipients: sendResult.rejectedRecipients,
+        };
+        await mutateCollection<EmailLog>('emailQueue', (cur) => (cur || []).filter(item => item.id !== id));
+        await mutateCollection<EmailLog>('emails', (cur) => (cur || []).map(item => (item.id === id ? updatedLog : item)));
+        await cleanupUnreferencedAttachments([target]);
+        return updatedLog;
+      }
+
+      // Temporary failure with retries remaining -> re-queue in emailQueue with 1m / 5m / 15m backoff
+      if (sendResult.failureKind === 'TEMPORARY' && attemptCount <= RETRY_DELAYS_MS.length) {
+        const delayMs = RETRY_DELAYS_MS[attemptCount - 1];
+        const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+        const requeued: EmailLog = {
+          ...target,
+          status: 'BUFFERED',
+          bufferedUntil: nextRetryAt,
+          nextRetryAt,
+          attemptCount,
+          smtpResponse: sendResult.smtpResponse,
+          errorMessage: sendResult.errorMessage,
+          rejectedRecipients: sendResult.rejectedRecipients,
+        };
+        await mutateCollection<EmailLog>('emailQueue', (cur) => {
+          const list = cur || [];
+          return list.some(item => item.id === id)
+            ? list.map(item => (item.id === id ? requeued : item))
+            : [...list, requeued];
+        });
+        await mutateCollection<EmailLog>('emails', (cur) => (cur || []).map(item => (item.id === id ? requeued : item)));
+        const timer = armQueueTimer(requeued, delayMs);
+        bufferedEmails.set(id, {
+          id,
+          payload: payloadToSend,
+          queuedAt: requeued.sentAt,
+          bufferedUntil: nextRetryAt,
+          timer,
+          persistedAttachments: expectedAttachmentCount,
+        });
+        return requeued;
+      }
+
+      // Permanent failure, ambiguous post-DATA drop, or retries exhausted -> mark FAILED, keep bodyHtml & attachments
+      const failedLog: EmailLog = {
+        ...target,
+        status: 'FAILED',
+        sentAt: nowIso,
+        attemptCount,
+        nextRetryAt: undefined,
+        needsManualCheck: sendResult.failureKind === 'AMBIGUOUS',
+        smtpResponse: sendResult.smtpResponse,
+        errorMessage: sendResult.errorMessage,
+        rejectedRecipients: sendResult.rejectedRecipients,
+      };
+      await mutateCollection<EmailLog>('emailQueue', (cur) => (cur || []).filter(item => item.id !== id));
+      await mutateCollection<EmailLog>('emails', (cur) => (cur || []).map(item => (item.id === id ? failedLog : item)));
+      return failedLog;
+    });
+  } finally {
+    sendingInProgress.delete(id);
+  }
+}
+
+export const flushBufferedEmail = sendBufferedEmailNow;
+
+export async function cancelBufferedEmail(id: string): Promise<boolean> {
+  if (sendingInProgress.has(id)) return false;
+  const entry = bufferedEmails.get(id);
+  if (entry?.timer) clearTimeout(entry.timer);
+  bufferedEmails.delete(id);
+
+  let cancelled: EmailLog | undefined;
+  await mutateCollection<EmailLog>('emailQueue', (cur) => {
+    const list = cur || [];
+    const hit = list.find(item => item.id === id);
+    if (hit) cancelled = hit;
+    return list.filter(item => item.id !== id);
+  });
+
+  let found = Boolean(cancelled);
+  await mutateCollection<EmailLog>('emails', (current) =>
+    (current || []).map(item => {
+      if (item.id === id && item.status !== 'SENT' && item.status !== 'CANCELLED') {
+        found = true;
+        if (!cancelled) cancelled = item;
+        return {
+          ...item,
+          status: 'CANCELLED' as const,
+          nextRetryAt: undefined,
+          errorMessage: 'Deleted from queue before dispatch',
+        };
+      }
+      return item;
+    })
+  );
+
+  if (cancelled) await cleanupUnreferencedAttachments([cancelled]);
+  return found;
+}
+
+/** `only` / `except` narrow a bulk action to (or away from) one category, e.g. certificates have their own Mailroom tab. */
+export interface BufferedScope { only?: EmailCategory; except?: EmailCategory }
+function matchesScope(item: { category: EmailCategory }, scope?: BufferedScope): boolean {
+  return (!scope?.only || item.category === scope.only) && (!scope?.except || item.category !== scope.except);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function getPacingMs(): Promise<number> {
+  const settings = await getEmailSettings();
+  const raw = Number(settings.pacingMs ?? DEFAULT_PACING_GAP_MS);
+  if (!Number.isFinite(raw) || raw < DEFAULT_PACING_GAP_MS) return DEFAULT_PACING_GAP_MS;
+  return Math.min(60000, Math.round(raw));
+}
+
+export async function flushAllBufferedEmails(scope?: BufferedScope): Promise<number> {
+  await migrateLegacyBufferedEmails();
+  const queueRows = ((await readCollection<EmailLog>('emailQueue')) || []).filter(
+    (item) => item.status === 'BUFFERED' && matchesScope(item, scope) && !sendingInProgress.has(item.id)
+  );
+  const gapMs = await getPacingMs();
+  // Fire in background via serial send queue respecting the gap.
+  void (async () => {
+    for (const item of queueRows) {
+      await sendBufferedEmailNow(item.id, { gapMs: item.gapMs ?? gapMs }).catch((err) => {
+        console.error(`[email-service] Flush failed for buffered email ${item.id}:`, err);
+      });
+    }
+  })();
+  return queueRows.length;
+}
+
+export async function flushBatchBufferedEmails(batchName: string): Promise<{ count: number; started: boolean }> {
+  await migrateLegacyBufferedEmails();
+  const targetRows = ((await readCollection<EmailLog>('emailQueue')) || []).filter(
+    (item) => item.status === 'BUFFERED' && item.batchName === batchName && !sendingInProgress.has(item.id)
+  );
+  if (targetRows.length === 0) return { count: 0, started: false };
+  const defaultGap = await getPacingMs();
+  // Run in the background through the single serial send queue so the HTTP request returns immediately.
+  void (async () => {
+    for (const item of targetRows) {
+      await sendBufferedEmailNow(item.id, { gapMs: item.gapMs ?? defaultGap }).catch((err) => {
+        console.error(`[email-service] Batch flush failed for ${item.id}:`, err);
+      });
+    }
+  })();
+  return { count: targetRows.length, started: true };
+}
+
+/**
+ * Cancels every queued email in `batchName` in ONE DB write to `emailQueue` and ONE DB write to `emails`.
+ * Does NOT run the sweep! Leaves any in-flight mail untouched. Cleans up unreferenced attachments afterwards.
+ */
+export async function cancelBatchBufferedEmails(batchName: string): Promise<number> {
+  const queueRows = (await readCollection<EmailLog>('emailQueue')) || [];
+  const toCancel = queueRows.filter((item) => item.batchName === batchName && !sendingInProgress.has(item.id));
+  if (toCancel.length === 0) return 0;
+
+  const cancelIds = new Set(toCancel.map((i) => i.id));
+  for (const id of cancelIds) {
     const entry = bufferedEmails.get(id);
-    if (entry?.timer) {
-      clearTimeout(entry.timer);
-    }
+    if (entry?.timer) clearTimeout(entry.timer);
     bufferedEmails.delete(id);
+  }
 
-    const currentLogs = await readCollection<EmailLog>('emails');
-    const target = currentLogs.find(l => l.id === id);
-    if (!target || target.status === 'CANCELLED' || target.status === 'SENT') {
-      return null;
-    }
+  await mutateCollection<EmailLog>('emailQueue', (cur) => (cur || []).filter((item) => !cancelIds.has(item.id)));
+  await mutateCollection<EmailLog>('emails', (cur) =>
+    (cur || []).map((item) =>
+      cancelIds.has(item.id) && item.status !== 'SENT'
+        ? {
+            ...item,
+            status: 'CANCELLED' as const,
+            nextRetryAt: undefined,
+            errorMessage: 'Deleted from queue before dispatch',
+          }
+        : item
+    )
+  );
 
-    console.log(`[email-service] Dispatching buffered email ${id} to ${target.to} via SMTP...`);
+  await cleanupUnreferencedAttachments(toCancel);
+  return toCancel.length;
+}
 
-    const payloadToSend: SendEmailPayload = entry?.payload || {
+export async function retryFailedEmail(id: string): Promise<EmailLog | null> {
+  const logs = await readCollection<EmailLog>('emails');
+  const target = (logs || []).find((l) => l.id === id);
+  if (!target || target.status !== 'FAILED') return null;
+
+  const gapMs = await getPacingMs();
+  return await enqueueSerialSend(gapMs, async () => {
+    const attachments = (target.attachmentKeys?.length || target.sharedAttachmentIds?.length)
+      ? await loadPersistedAttachments(target)
+      : undefined;
+    const result = await executeSmtpSend({
       to: target.to,
       subject: target.subject,
       bodyText: target.bodyText,
@@ -1319,210 +1863,73 @@ export async function sendBufferedEmailNow(id: string): Promise<EmailLog | null>
       themeOverrides: target.themeOverrides,
       isGreetingCard: target.isGreetingCard,
       unsubscribeFooter: target.unsubscribeFooter,
-    };
-    // This process may not be the one that queued the email (or may have restarted): restore its files from disk.
-    if (!payloadToSend.attachments?.length && target.attachmentKeys?.length) {
-      payloadToSend.attachments = await loadPersistedAttachments(target);
-      if (target.attachmentsMeta?.length && payloadToSend.attachments?.length !== target.attachmentKeys.length) {
-        const failed: EmailLog = { ...target, status: 'FAILED', sentAt: new Date().toISOString(), errorMessage: 'The attachment could not be read, so the email was not sent without it.' };
-        await mutateCollection<EmailLog>('emails', (current) => (current || []).map((item) => (item.id === id ? failed : item)));
-        return failed;
-      }
-    }
+      attachments,
+    });
 
-    const sendResult = await executeSmtpSend(payloadToSend);
-
-    const updatedLog: EmailLog = {
+    const attemptCount = (target.attemptCount || 0) + 1;
+    const updated: EmailLog = {
       ...target,
-      status: sendResult.status,
+      status: result.status,
+      bodyHtml: result.status === 'SENT' ? '' : target.bodyHtml,
       sentAt: new Date().toISOString(),
-      smtpResponse: sendResult.smtpResponse,
-      errorMessage: sendResult.errorMessage,
-      rejectedRecipients: sendResult.rejectedRecipients,
+      attemptCount,
+      nextRetryAt: undefined,
+      needsManualCheck: result.failureKind === 'AMBIGUOUS',
+      smtpResponse: result.smtpResponse,
+      errorMessage: result.errorMessage,
+      rejectedRecipients: result.rejectedRecipients,
     };
 
-    await mutateCollection<EmailLog>('emails', (current) => {
-      return (current || []).map(item => item.id === id ? updatedLog : item);
-    });
-    if (sendResult.status === 'SENT') await discardPersistedAttachments(target);
-
-    console.log(`[email-service] Buffered email ${id} dispatch complete. Result: ${sendResult.status} (SMTP: ${sendResult.smtpResponse || sendResult.errorMessage || 'OK'})`);
-    return updatedLog;
-  } finally {
-    sendingInProgress.delete(id);
-  }
-}
-
-export const flushBufferedEmail = sendBufferedEmailNow;
-
-export async function cancelBufferedEmail(id: string): Promise<boolean> {
-  await restoreBufferedQueue();
-  const entry = bufferedEmails.get(id);
-  if (entry?.timer) {
-    clearTimeout(entry.timer);
-  }
-  bufferedEmails.delete(id);
-
-  let found = false;
-  let cancelled: EmailLog | undefined;
-  await mutateCollection<EmailLog>('emails', (current) => {
-    return (current || []).map(item => {
-      if (item.id === id) {
-        found = true;
-        cancelled = item;
-        return {
-          ...item,
-          status: 'CANCELLED',
-          errorMessage: 'Cancelled by administrator before 10-minute dispatch',
-        };
-      }
-      return item;
-    });
+    await mutateCollection<EmailLog>('emails', (current) =>
+      (current || []).map((item) => (item.id === id ? updated : item))
+    );
+    if (result.status === 'SENT') await cleanupUnreferencedAttachments([target]);
+    return updated;
   });
-
-  if (cancelled) await discardPersistedAttachments(cancelled);
-  return found;
-}
-
-/** `only` / `except` narrow a bulk action to (or away from) one category, e.g. certificates have their own Mailroom tab. */
-export interface BufferedScope { only?: EmailCategory; except?: EmailCategory }
-function scopedBufferedIds(scope?: BufferedScope): string[] {
-  return Array.from(bufferedEmails.entries())
-    .filter(([, e]) => (!scope?.only || e.payload.category === scope.only) && (!scope?.except || e.payload.category !== scope.except))
-    .map(([id]) => id);
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function getPacingMs(): Promise<number> {
-  const settings = await getEmailSettings();
-  const raw = Number(settings.pacingMs ?? 0);
-  if (!Number.isFinite(raw) || raw <= 0) return 0;
-  return Math.min(30000, Math.round(raw));
-}
-
-export async function flushAllBufferedEmails(scope?: BufferedScope): Promise<number> {
-  await restoreBufferedQueue();
-  const ids = scopedBufferedIds(scope);
-  const pacingMs = await getPacingMs();
-  if (pacingMs > 0) {
-    for (let i = 0; i < ids.length; i++) {
-      await sendBufferedEmailNow(ids[i]).catch((err) => {
-        console.error(`[email-service] Flush failed for buffered email ${ids[i]}:`, err);
-      });
-      if (i < ids.length - 1) await sleep(pacingMs);
-    }
-    return ids.length;
-  }
-  // Send in small parallel batches so a large queue doesn't outlast the HTTP
-  // request, and one failing email can't abort the rest of the flush.
-  const BATCH = 5;
-  for (let i = 0; i < ids.length; i += BATCH) {
-    const results = await Promise.allSettled(ids.slice(i, i + BATCH).map(id => sendBufferedEmailNow(id)));
-    results.forEach((r, idx) => {
-      if (r.status === 'rejected') console.error(`[email-service] Flush failed for buffered email ${ids[i + idx]}:`, r.reason);
-    });
-  }
-  return ids.length;
-}
-
-export async function flushBatchBufferedEmails(batchName: string): Promise<{ count: number; sent: number; failed: number }> {
-  await restoreBufferedQueue();
-  const ids = Array.from(bufferedEmails.entries())
-    .filter(([, e]) => e.payload.batchName === batchName)
-    .map(([id]) => id);
-  const pacingMs = await getPacingMs();
-  let sent = 0;
-  let failed = 0;
-  for (let i = 0; i < ids.length; i++) {
-    const res = await sendBufferedEmailNow(ids[i]).catch(() => null);
-    if (res?.status === 'SENT') sent++;
-    else failed++;
-    if (pacingMs > 0 && i < ids.length - 1) await sleep(pacingMs);
-  }
-  return { count: ids.length, sent, failed };
-}
-
-export async function cancelBatchBufferedEmails(batchName: string): Promise<number> {
-  await restoreBufferedQueue();
-  const ids = Array.from(bufferedEmails.entries())
-    .filter(([, e]) => e.payload.batchName === batchName)
-    .map(([id]) => id);
-  for (const id of ids) {
-    await cancelBufferedEmail(id);
-  }
-  return ids.length;
-}
-
-export async function retryFailedEmail(id: string): Promise<EmailLog | null> {
-  const logs = await readCollection<EmailLog>('emails');
-  const target = (logs || []).find((l) => l.id === id);
-  if (!target || target.status !== 'FAILED') return null;
-
-  const attachments = target.attachmentKeys?.length ? await loadPersistedAttachments(target) : undefined;
-  const result = await executeSmtpSend({
-    to: target.to,
-    subject: target.subject,
-    bodyText: target.bodyText,
-    bodyHtml: target.bodyHtml,
-    category: target.category,
-    batchName: target.batchName,
-    themeId: target.themeId,
-    themeOverrides: target.themeOverrides,
-    isGreetingCard: target.isGreetingCard,
-    unsubscribeFooter: target.unsubscribeFooter,
-    attachments,
-  });
-
-  const updated: EmailLog = {
-    ...target,
-    status: result.status,
-    sentAt: new Date().toISOString(),
-    smtpResponse: result.smtpResponse,
-    errorMessage: result.errorMessage,
-    rejectedRecipients: result.rejectedRecipients,
-  };
-
-  await mutateCollection<EmailLog>('emails', (current) =>
-    (current || []).map((item) => (item.id === id ? updated : item))
-  );
-  if (result.status === 'SENT') await discardPersistedAttachments(target);
-  return updated;
 }
 
 export async function retryAllFailedEmails(): Promise<{ attempted: number; sent: number; failed: number }> {
   const logs = await readCollection<EmailLog>('emails');
-  const failedIds = (logs || []).filter((l) => l.status === 'FAILED').map((l) => l.id);
-  const pacingMs = await getPacingMs();
+  const failedIds = (logs || []).filter((l) => l.status === 'FAILED' && !l.needsManualCheck).map((l) => l.id);
   let sent = 0;
   let failed = 0;
   for (let i = 0; i < failedIds.length; i++) {
     const res = await retryFailedEmail(failedIds[i]).catch(() => null);
     if (res?.status === 'SENT') sent++;
     else failed++;
-    if (pacingMs > 0 && i < failedIds.length - 1) await sleep(pacingMs);
   }
   return { attempted: failedIds.length, sent, failed };
 }
 
 export async function deleteEmailLog(id: string): Promise<boolean> {
-  let removed: EmailLog | undefined;
+  return (await deleteEmailLogsBatch([id])) > 0;
+}
+
+/** Delete multiple email log entries in ONE DB write to `emails` and ONE write to `emailQueue`. */
+export async function deleteEmailLogsBatch(ids: string[]): Promise<number> {
+  const uniqueIds = Array.from(new Set(ids.map((s) => s.trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return 0;
+  const idSet = new Set(uniqueIds);
+
+  const removed: EmailLog[] = [];
   await mutateCollection<EmailLog>('emails', (current) => {
     const list = current || [];
-    removed = list.find((item) => item.id === id);
-    if (!removed) return list;
-    return list.filter((item) => item.id !== id);
+    const kept: EmailLog[] = [];
+    for (const item of list) {
+      if (idSet.has(item.id)) removed.push(item);
+      else kept.push(item);
+    }
+    return kept;
   });
-  if (!removed) return false;
-  if (removed.status === 'BUFFERED') {
+  await mutateCollection<EmailLog>('emailQueue', (cur) => (cur || []).filter((item) => !idSet.has(item.id)));
+
+  for (const id of idSet) {
     const entry = bufferedEmails.get(id);
     if (entry?.timer) clearTimeout(entry.timer);
     bufferedEmails.delete(id);
   }
-  await discardPersistedAttachments(removed);
-  return true;
+  if (removed.length > 0) await cleanupUnreferencedAttachments(removed);
+  return removed.length;
 }
 
 export async function clearEmailLogs(includeBuffered = false): Promise<number> {
@@ -1541,24 +1948,52 @@ export async function clearEmailLogs(includeBuffered = false): Promise<number> {
     }
     return kept;
   });
-  for (const item of toDiscard) {
-    if (item.status === 'BUFFERED') {
+  if (includeBuffered) {
+    await mutateCollection<EmailLog>('emailQueue', () => []);
+    for (const item of toDiscard) {
       const entry = bufferedEmails.get(item.id);
       if (entry?.timer) clearTimeout(entry.timer);
       bufferedEmails.delete(item.id);
     }
-    await discardPersistedAttachments(item);
   }
+  await cleanupUnreferencedAttachments(toDiscard);
   return removedCount;
 }
 
+/**
+ * Cancels all queued emails (optionally scoped) in ONE write to `emailQueue` and ONE write to `emails`.
+ * Does NOT run the sweep! Leaves any in-flight mail untouched. Cleans up unreferenced attachments afterwards.
+ */
 export async function cancelAllBufferedEmails(scope?: BufferedScope): Promise<number> {
-  await restoreBufferedQueue();
-  const ids = scopedBufferedIds(scope);
-  for (const id of ids) {
-    await cancelBufferedEmail(id);
+  const queueRows = (await readCollection<EmailLog>('emailQueue')) || [];
+  const toCancel = queueRows.filter(
+    (item) => matchesScope(item, scope) && !sendingInProgress.has(item.id)
+  );
+  if (toCancel.length === 0) return 0;
+
+  const cancelIds = new Set(toCancel.map((i) => i.id));
+  for (const id of cancelIds) {
+    const entry = bufferedEmails.get(id);
+    if (entry?.timer) clearTimeout(entry.timer);
+    bufferedEmails.delete(id);
   }
-  return ids.length;
+
+  await mutateCollection<EmailLog>('emailQueue', (cur) => (cur || []).filter((item) => !cancelIds.has(item.id)));
+  await mutateCollection<EmailLog>('emails', (cur) =>
+    (cur || []).map((item) =>
+      cancelIds.has(item.id) && item.status !== 'SENT'
+        ? {
+            ...item,
+            status: 'CANCELLED' as const,
+            nextRetryAt: undefined,
+            errorMessage: 'Deleted from queue before dispatch',
+          }
+        : item
+    )
+  );
+
+  await cleanupUnreferencedAttachments(toCancel);
+  return toCancel.length;
 }
 
 export async function getBufferedEmails(): Promise<Array<{
@@ -1573,26 +2008,38 @@ export async function getBufferedEmails(): Promise<Array<{
   remainingSeconds: number;
   hasAttachments: boolean;
   attachmentCount: number;
+  attemptCount?: number;
+  nextRetryAt?: string;
+  errorMessage?: string;
 }>> {
-  await restoreBufferedQueue();
+  await migrateLegacyBufferedEmails();
+  ensureSweeperInterval();
+  const queueRows = ((await readCollection<EmailLog>('emailQueue')) || []).filter((e) => e.status === 'BUFFERED');
   const now = Date.now();
-  return Array.from(bufferedEmails.values()).map(entry => {
-    const untilMs = new Date(entry.bufferedUntil).getTime();
-    const remainingMs = Math.max(0, untilMs - now);
-    return {
-      id: entry.id,
-      to: entry.payload.to,
-      subject: entry.payload.subject,
-      category: entry.payload.category,
-      ...(entry.payload.batchName ? { batchName: entry.payload.batchName } : {}),
-      queuedAt: entry.queuedAt,
-      bufferedUntil: entry.bufferedUntil,
-      remainingMs,
-      remainingSeconds: Math.ceil(remainingMs / 1000),
-      hasAttachments: Boolean((entry.payload.attachments && entry.payload.attachments.length > 0) || entry.persistedAttachments),
-      attachmentCount: entry.payload.attachments?.length || entry.persistedAttachments || 0,
-    };
-  });
+  return queueRows
+    .map((entry) => {
+      const bufferedUntil = entry.bufferedUntil || new Date(now).toISOString();
+      const untilMs = new Date(bufferedUntil).getTime();
+      const remainingMs = Math.max(0, untilMs - now);
+      const attachmentCount = (entry.attachmentKeys?.length || 0) + (entry.sharedAttachmentIds?.length || 0);
+      return {
+        id: entry.id,
+        to: entry.to,
+        subject: entry.subject,
+        category: entry.category,
+        ...(entry.batchName ? { batchName: entry.batchName } : {}),
+        queuedAt: entry.sentAt || new Date(now).toISOString(),
+        bufferedUntil,
+        remainingMs,
+        remainingSeconds: Math.ceil(remainingMs / 1000),
+        hasAttachments: attachmentCount > 0,
+        attachmentCount,
+        ...(entry.attemptCount ? { attemptCount: entry.attemptCount } : {}),
+        ...(entry.nextRetryAt ? { nextRetryAt: entry.nextRetryAt } : {}),
+        ...(entry.errorMessage ? { errorMessage: entry.errorMessage } : {}),
+      };
+    })
+    .sort((a, b) => a.bufferedUntil.localeCompare(b.bufferedUntil));
 }
 
 /**
@@ -1655,25 +2102,20 @@ export async function dispatchEmail(payload: SendEmailPayload): Promise<EmailLog
     ...(payload.unsubscribeFooter !== undefined ? { unsubscribeFooter: payload.unsubscribeFooter } : {}),
     attachmentsMeta: resolvedAttachments.map(a => ({ filename: a.filename, contentType: a.contentType, ...(a.cid ? { cid: a.cid } : {}) })),
   };
-  const persisted = await persistAttachments(payloadWithAttachments);
+  const persisted = await persistAttachments(payloadWithAttachments.attachments);
   if (persisted) {
     newEmail.attachmentKeys = persisted.keys;
     newEmail.attachmentFolder = persisted.folder;
   }
 
   try {
+    await mutateCollection<EmailLog>('emailQueue', (current) => [...(current || []), newEmail]);
     await mutateCollection<EmailLog>('emails', (current) => [newEmail, ...(current || [])]);
   } catch (err) {
     console.error('[email-service] Failed to persist buffered email to database:', err);
   }
 
-  const timer = delayMs <= 2_147_483_647
-    ? setTimeout(() => {
-        sendBufferedEmailNow(id).catch(err => {
-          console.error(`[email-service] Error sending buffered email ${id}:`, err);
-        });
-      }, delayMs)
-    : null;
+  const timer = armQueueTimer(newEmail, delayMs);
 
   bufferedEmails.set(id, {
     id,
@@ -1684,6 +2126,120 @@ export async function dispatchEmail(payload: SendEmailPayload): Promise<EmailLog
   });
 
   return newEmail;
+}
+
+/**
+ * Queue an entire batch in ONE write to `emailAttachments` (for shared files),
+ * ONE write to `emailQueue`, and ONE write to `emails`.
+ * Each recipient `i` receives `sendAt = start + i * gapMs` (default 2s gap, minimum 2s for multi-recipient batches).
+ */
+export async function dispatchEmailBatch(
+  payloads: SendEmailPayload[],
+  options?: { sharedAttachments?: EmailAttachment[]; gapMs?: number; sendAt?: string }
+): Promise<EmailLog[]> {
+  if (payloads.length === 0) return [];
+  if (payloads.length === 1 && !options?.sharedAttachments?.length) {
+    const single = await dispatchEmail(payloads[0]);
+    return [single];
+  }
+
+  await restoreBufferedQueue();
+  const settings = await getEmailSettings();
+  const rawDelayMin = Number(settings.sendDelayMinutes ?? 10);
+  const delayMinutes = Number.isFinite(rawDelayMin) ? Math.min(1440, Math.max(0, Math.round(rawDelayMin))) : 10;
+
+  const parsedStart = options?.sendAt ? Date.parse(options.sendAt) : NaN;
+  const startMs = Number.isFinite(parsedStart)
+    ? Math.max(Date.now(), parsedStart)
+    : Date.now() + delayMinutes * 60 * 1000;
+
+  const requestedGap = Number(options?.gapMs ?? DEFAULT_PACING_GAP_MS);
+  const gapMs = payloads.length > 1
+    ? Math.max(DEFAULT_PACING_GAP_MS, Number.isFinite(requestedGap) ? Math.round(requestedGap) : DEFAULT_PACING_GAP_MS)
+    : 0;
+
+  // Store shared batch attachments ONCE in disk + emailAttachments collection.
+  const sharedRecords = await persistSharedAttachments(options?.sharedAttachments);
+  const sharedAttachmentIds = sharedRecords.map((r) => r.id);
+  const sharedMeta = sharedRecords.map((r) => ({
+    filename: r.filename,
+    contentType: r.contentType,
+    ...(r.cid ? { cid: r.cid } : {}),
+  }));
+
+  const nowIso = new Date().toISOString();
+  const entries: EmailLog[] = [];
+  const inMemoryPayloads: Array<{ log: EmailLog; payload: SendEmailPayload; delayMs: number }> = [];
+
+  for (let i = 0; i < payloads.length; i++) {
+    const p = payloads[i];
+    const id = `email-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 7)}`;
+    const ownSendAt = p.sendAt ? Date.parse(p.sendAt) : NaN;
+    const sendAtMs = Number.isFinite(ownSendAt) ? ownSendAt : startMs + i * gapMs;
+    const bufferedUntil = new Date(sendAtMs).toISOString();
+
+    const { html: finalBodyHtml, attachments: resolvedPersonal } = await buildEmailHtmlWithAttachments({
+      ...p,
+      attachments: p.attachments,
+    });
+    const personalPersisted = await persistAttachments(resolvedPersonal);
+    const personalMeta = resolvedPersonal.map((a) => ({
+      filename: a.filename,
+      contentType: a.contentType,
+      ...(a.cid ? { cid: a.cid } : {}),
+    }));
+
+    const log: EmailLog = {
+      id,
+      to: p.to,
+      subject: p.subject,
+      bodyText: p.bodyText,
+      bodyHtml: finalBodyHtml,
+      category: p.category,
+      status: 'BUFFERED',
+      sentAt: nowIso,
+      bufferedUntil,
+      ...(p.batchName ? { batchName: p.batchName } : {}),
+      ...(gapMs > 0 ? { gapMs } : {}),
+      ...(p.themeId ? { themeId: p.themeId } : {}),
+      ...(p.themeOverrides ? { themeOverrides: p.themeOverrides } : {}),
+      ...(p.isGreetingCard !== undefined ? { isGreetingCard: p.isGreetingCard } : {}),
+      ...(p.unsubscribeFooter !== undefined ? { unsubscribeFooter: p.unsubscribeFooter } : {}),
+      ...(sharedAttachmentIds.length > 0 ? { sharedAttachmentIds } : {}),
+      ...(personalPersisted ? { attachmentKeys: personalPersisted.keys, attachmentFolder: personalPersisted.folder } : {}),
+      attachmentsMeta: [...sharedMeta, ...personalMeta],
+    };
+
+    entries.push(log);
+    inMemoryPayloads.push({
+      log,
+      payload: {
+        ...p,
+        bodyHtml: finalBodyHtml,
+        gapMs,
+        attachments: [...(options?.sharedAttachments || []), ...resolvedPersonal],
+      },
+      delayMs: Math.max(0, sendAtMs - Date.now()),
+    });
+  }
+
+  // Persist the entire batch in ONE write to emailQueue and ONE write to emails.
+  await mutateCollection<EmailLog>('emailQueue', (cur) => [...(cur || []), ...entries]);
+  await mutateCollection<EmailLog>('emails', (cur) => [...entries.slice().reverse(), ...(cur || [])]);
+
+  for (const item of inMemoryPayloads) {
+    const timer = armQueueTimer(item.log, item.delayMs);
+    bufferedEmails.set(item.log.id, {
+      id: item.log.id,
+      payload: item.payload,
+      queuedAt: nowIso,
+      bufferedUntil: item.log.bufferedUntil || nowIso,
+      timer,
+      persistedAttachments: (item.log.attachmentKeys?.length || 0) + (item.log.sharedAttachmentIds?.length || 0),
+    });
+  }
+
+  return entries;
 }
 
 export function generateGroupPolicyGrantEmailTemplate(

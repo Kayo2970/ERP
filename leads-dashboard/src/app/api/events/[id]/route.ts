@@ -1,12 +1,69 @@
 import { NextResponse } from 'next/server';
-import { mutateCollection, readCollection } from '@/lib/server-db';
-import { gateEventAction, eventEditKeys, holdEditForApproval, classifyApprovalUpdate, canDecidePending } from '@/lib/approval-gate';
+import { mutateCollection, readCollection, moveEventBudgetsToDate } from '@/lib/server-db';
+import { gateEventAction, eventEditKeys, holdEditForApproval, stampPendingCreate, classifyApprovalUpdate, canDecidePending } from '@/lib/approval-gate';
 import { cascadeDeleteEvent } from '@/lib/cascade-delete';
 import { fanOutAutoApproval, cascadeCloseAutoApprovals, deleteLinkedApprovalRequests, resolveCustomApprovalPanel } from '@/lib/approval-sync';
 import { requireSession, requirePermission, ForbiddenError } from '@/lib/session';
 import { canDeleteEvent, getAccessLevelSettingsServer, isEventsHeadGgCampus } from '@/lib/permissions-server';
 import { apiError } from '@/lib/api-error';
 import { dispatchCommitteeRosterEmails } from '@/lib/committee-roster-email';
+
+function isDeletedEventId(deletedIds: any[], id: string): boolean {
+  return (deletedIds || []).some((x: any) => (typeof x === 'string' ? x : x?.id) === id);
+}
+
+const PENDING_EMAIL_STATUSES = new Set(['BUFFERED', 'PENDING', 'QUEUED', 'SCHEDULED']);
+
+async function cancelPendingEventEmails(eventId: string, eventTitle?: string) {
+  const now = new Date().toISOString();
+  const cancelledScheduleIds = new Set<string>();
+  for (const schedCol of ['certificateSchedules', 'passEmailSchedules'] as const) {
+    try {
+      await mutateCollection(schedCol, (cur: any[]) =>
+        (cur || []).map((s: any) => {
+          if (s?.eventId === eventId && (s.status === 'Scheduled' || s.status === 'Running')) {
+            if (s.id) cancelledScheduleIds.add(s.id);
+            return { ...s, status: 'Cancelled', cancelledAt: now };
+          }
+          return s;
+        })
+      );
+    } catch (err) {
+      console.error(`[events-api] Failed to cancel ${schedCol}:`, err);
+    }
+  }
+
+  const titleLower = (eventTitle || '').trim().toLowerCase();
+  const matchesEvent = (r: any) => {
+    if (!r || !PENDING_EMAIL_STATUSES.has(String(r.status || '').toUpperCase())) return false;
+    if (r.eventId === eventId || r.meta?.eventId === eventId || r.metadata?.eventId === eventId) return true;
+    if (r.scheduleId && cancelledScheduleIds.has(r.scheduleId)) return true;
+    const isCertOrPass = r.category === 'CERTIFICATE' || r.category === 'EVENT_PASS';
+    if (isCertOrPass && titleLower && String(r.subject || '').toLowerCase().includes(titleLower)) return true;
+    return false;
+  };
+
+  for (const col of ['emails', 'emailQueue'] as const) {
+    try {
+      await mutateCollection(col, (cur: any[]) => {
+        let changed = false;
+        const next = (cur || []).map((r: any) => {
+          if (!matchesEvent(r)) return r;
+          changed = true;
+          return {
+            ...r,
+            status: 'CANCELLED',
+            cancelledAt: now,
+            errorMessage: 'Cancelled because the event was deleted',
+          };
+        });
+        return changed ? next : cur;
+      });
+    } catch (err) {
+      console.error(`[events-api] Failed to cancel pending ${col}:`, err);
+    }
+  }
+}
 
 const PENDING_APPROVAL_MESSAGE: Record<string, string> = {
   pending_create: 'This event was created and needs sign-off from the Centre Head, Advisor, or GG Campus Events Head before it goes live.',
@@ -46,20 +103,39 @@ export async function PATCH(
     // Chain of command. Only a record that is genuinely pending can be decided (and only by its approver); a client that
     // sends approvalStatus "approved" on a record that isn't pending is trying to skip sign-off, so that is stripped.
     const storedEvent = (await readCollection<any>('events')).find((e: any) => e.id === id);
-    const kind = classifyApprovalUpdate(storedEvent, updates);
-    if (kind === 'decision') {
-      if (!(await canDecidePending(storedEvent, actor, isEventsHeadGgCampus))) {
-        throw new ForbiddenError('You are not authorized to decide this event — it needs sign-off from the designated approver.');
+    if (!storedEvent) {
+      // Refuse tombstoned (deleted) IDs so an old open tab cannot resurrect a deleted event.
+      if (isDeletedEventId(await readCollection<any>('deletedEventIds'), id)) {
+        return NextResponse.json({ error: 'This event has been deleted and cannot be restored.' }, { status: 410 });
+      }
+      // Unknown event ID still creates it (a failed first save relies on this),
+      // BUT with the same create permission and sign-off as POST.
+      delete updates.approvalStatus;
+      delete updates.decidedBy;
+      delete updates.decidedAt;
+      const createGate = await gateEventAction(actor, 'CREATE');
+      if (!createGate.allowed) {
+        return NextResponse.json({ error: "You don't have permission to create events." }, { status: 403 });
+      }
+      if (createGate.requiresApproval) {
+        stampPendingCreate(updates, createGate, actor);
       }
     } else {
-      const editKeys = eventEditKeys(updates);
-      if (editKeys.length > 0 && storedEvent) {
-        const gate = await gateEventAction(actor, 'EDIT');
-        if (!gate.allowed) {
-          return NextResponse.json({ error: "You don't have permission to edit events." }, { status: 403 });
+      const kind = classifyApprovalUpdate(storedEvent, updates);
+      if (kind === 'decision') {
+        if (!(await canDecidePending(storedEvent, actor, isEventsHeadGgCampus))) {
+          throw new ForbiddenError('You are not authorized to decide this event — it needs sign-off from the designated approver.');
         }
-        if (gate.requiresApproval && !PENDING_STATES.has(storedEvent.approvalStatus)) {
-          holdEditForApproval(storedEvent, updates, editKeys, gate, actor);
+      } else {
+        const editKeys = eventEditKeys(updates);
+        if (editKeys.length > 0) {
+          const gate = await gateEventAction(actor, 'EDIT');
+          if (!gate.allowed) {
+            return NextResponse.json({ error: "You don't have permission to edit events." }, { status: 403 });
+          }
+          if (gate.requiresApproval && !PENDING_STATES.has(storedEvent.approvalStatus)) {
+            holdEditForApproval(storedEvent, updates, editKeys, gate, actor);
+          }
         }
       }
     }
@@ -105,6 +181,21 @@ export async function PATCH(
           await cascadeCloseAutoApprovals('event', result.id, result.approvalStatus, result.decidedBy);
         } catch (approvalErr) {
           console.error('[events-api] Approval cascade-close failed:', approvalErr);
+        }
+      }
+
+      // Move linked budget lines whenever an event's start date changes
+      // (even if the person moving the event has no budget rights).
+      if (
+        previous &&
+        result.startDate &&
+        result.startDate !== previous.startDate &&
+        result.approvalStatus !== 'pending_edit'
+      ) {
+        try {
+          await moveEventBudgetsToDate(result.id, result.startDate, result.title);
+        } catch (budgetErr) {
+          console.error('[events-api] Failed to move event budgets:', budgetErr);
         }
       }
 
@@ -179,14 +270,24 @@ export async function DELETE(
     const { id } = await params;
     let found = false;
     let deletedCommitteeIds: string[] = [];
+    let deletedEventTitle = '';
     await mutateCollection('events', (current) => {
       const target = current.find((e: any) => e.id === id);
+      deletedEventTitle = target?.title || '';
       deletedCommitteeIds = (target?.committees || []).map((c: any) => c.id);
       const filtered = current.filter((e: any) => e.id !== id);
       found = filtered.length < current.length;
       return filtered;
     });
     if (!found) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+    // Record tombstone so an old open tab cannot resurrect the deleted event.
+    await mutateCollection('deletedEventIds', (cur: any[]) =>
+      isDeletedEventId(cur, id)
+        ? cur
+        : [{ id, deletedAt: new Date().toISOString(), deletedBy: actor.name || actor.email }, ...(cur || [])]
+    );
+    // Cancel pending certificate and pass emails (already-issued certificates are kept).
+    await cancelPendingEventEmails(id, deletedEventTitle);
     await deleteLinkedApprovalRequests('event', id);
     await cascadeDeleteEvent(id);
     for (const committeeId of deletedCommitteeIds) {

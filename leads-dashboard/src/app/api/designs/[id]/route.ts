@@ -3,9 +3,19 @@ import { mutateCollection, readCollection } from '@/lib/server-db';
 import { deleteStoredFile, deleteStoredFilesForRecord, saveBase64File, readStoredFile } from '@/lib/file-storage';
 import { cascadeCloseAutoApprovals, deleteLinkedApprovalRequests, fanOutAutoApproval } from '@/lib/approval-sync';
 import { requireSession, ForbiddenError } from '@/lib/session';
-import { getAccessLevelSettingsServer, canReviewDesignProofread, canViewAllDesigns, hasCap } from '@/lib/permissions-server';
+import { getAccessLevelSettingsServer, canReviewDesignProofread, canViewAllDesigns, hasCap, isSocialMediaTeamMember, isSocialMediaHeadOrSrHead } from '@/lib/permissions-server';
 import { isRequesterOverrideApprover } from '@/lib/approval-gate';
 import { apiError } from '@/lib/api-error';
+import {
+  normalizeCaptionStatus,
+  normalizeDesignRecord,
+  isSocialMediaDesign,
+  isDesignProofreadApproved,
+  isCaptionOrPostingOnlyPatch,
+  isCaptionOrPostingTask,
+  isDesignZoneTask,
+  isParentEventTask,
+} from '@/lib/design-workflow';
 
 /**
  * Builds a human-readable attachment filename ("<Design Title> - <Category>.<ext>")
@@ -39,20 +49,56 @@ export async function PATCH(
     // owner editing their own submission, not a review decision, so it must
     // stay owner-editable rather than requiring reviewer permissions.
     const settings = await getAccessLevelSettingsServer();
-    const existingDesigns = await readCollection<any>('designs');
+    const [existingDesigns, existingTasks] = await Promise.all([
+      readCollection<any>('designs'),
+      readCollection<any>('tasks').catch(() => [] as any[]),
+    ]);
     const existing = existingDesigns.find((d: any) => d.id === id);
-    const isOwner = !!existing && actor.id === existing.designerId;
+    const isOwner = !!existing && (
+      actor.id === existing.designerId ||
+      Boolean(actor.email && existing.designerEmail && actor.email.toLowerCase() === existing.designerEmail.toLowerCase())
+    );
     const incomingStyleStatus = body.styleStatus;
     const incomingReviewStatus = body.review?.status;
     const isReviewAction = incomingStyleStatus === 'Style Approved' || incomingStyleStatus === 'Style Rejected'
       || incomingReviewStatus === 'Proofread Approved' || incomingReviewStatus === 'Changes Requested';
+    const isCaptionOrPostingUpdate = !isReviewAction && isCaptionOrPostingOnlyPatch(body);
+    const isSocialMember = isSocialMediaTeamMember(actor) || isSocialMediaHeadOrSrHead(actor);
+    const isAssignedToDesignTask = !!existing && existingTasks.some((t: any) => {
+      const isRelated = t.designId === id
+        || t.id === existing.captionTaskId
+        || t.id === existing.captionApprovalTaskId
+        || t.id === existing.postingInstagramTaskId
+        || t.id === existing.postingLinkedinTaskId;
+      if (!isRelated) return false;
+      return (
+        (actor.id && (t.assigneeId === actor.id || (Array.isArray(t.assigneeIds) && t.assigneeIds.includes(actor.id)))) ||
+        Boolean(actor.email && t.assigneeEmail && t.assigneeEmail.toLowerCase() === actor.email.toLowerCase())
+      );
+    });
+
     if (isReviewAction) {
       const isStyleAction = incomingStyleStatus === 'Style Approved' || incomingStyleStatus === 'Style Rejected';
       const isOverride = await isRequesterOverrideApprover({ id: existing?.designerId, email: existing?.designerEmail, name: existing?.designerName }, actor);
       // A Group Policy DESIGN_STYLE_APPROVE grant lets someone approve/reject on the Style Review step
       if (!canReviewDesignProofread(actor, settings, existing) && !isOverride && !(isStyleAction && hasCap(actor, 'DESIGN_STYLE_APPROVE'))) throw new ForbiddenError();
+    } else if (isCaptionOrPostingUpdate) {
+      // Allow submitters, Social Media team members, reviewers, and task assignees to save captions/posting
+      const canAdvanceCaptionPosting =
+        isOwner ||
+        canViewAllDesigns(actor, settings) ||
+        isSocialMember ||
+        isAssignedToDesignTask ||
+        canReviewDesignProofread(actor, settings, existing);
+      if (!canAdvanceCaptionPosting) throw new ForbiddenError();
     } else if (!isOwner && !canViewAllDesigns(actor, settings)) {
       throw new ForbiddenError();
+    }
+
+    // Normalize legacy caption status values (e.g. "pending submission" -> "pending_submission")
+    if (body.captionStatus !== undefined) {
+      const normalizedCaption = normalizeCaptionStatus(body.captionStatus);
+      if (normalizedCaption) body.captionStatus = normalizedCaption;
     }
 
     // A replaced file arrives the same way a brand-new submission's does —
@@ -92,8 +138,8 @@ export async function PATCH(
       const previousReviewStatus = next[idx].review?.status;
       const wasProofreadApproved = previousReviewStatus === 'Proofread Approved';
       const wasProofreadRejected = previousReviewStatus === 'Changes Requested';
-      const wasCaptionApproved = next[idx].captionStatus === 'approved';
-      const merged = { ...next[idx], ...body };
+      const wasCaptionApproved = normalizeCaptionStatus(next[idx].captionStatus) === 'approved';
+      const merged = normalizeDesignRecord({ ...next[idx], ...body }, existingTasks);
       if (!wasStyleApproved && merged.styleStatus === 'Style Approved') {
         justStyleApproved = true;
       }
@@ -106,8 +152,12 @@ export async function PATCH(
       if (!wasProofreadRejected && merged.review?.status === 'Changes Requested') {
         justProofreadRejected = true;
       }
-      if (!wasCaptionApproved && merged.captionStatus === 'approved') {
+      if (!wasCaptionApproved && normalizeCaptionStatus(merged.captionStatus) === 'approved' && isSocialMediaDesign(merged, existingTasks)) {
         justCaptionApproved = true;
+      }
+      // General rule: non-Social-Media designs are Completed once proofread is approved.
+      if (!isSocialMediaDesign(merged, existingTasks) && isDesignProofreadApproved(merged)) {
+        merged.workflowStage = 'completed';
       }
       // The designer resubmitting (updateDesignFile() resets styleStatus/
       // review back to pending when replacing the file) after an earlier
@@ -128,6 +178,75 @@ export async function PATCH(
     // accumulate on disk under a different filename than the new one.
     if (previousStorageKey) {
       await deleteStoredFile(previousStorageKey);
+    }
+
+    // Server-authoritative task closing rule (guarded against dangling taskIds):
+    // 1. Non-Social-Media designs: cleanly close any leftover caption/posting tasks.
+    // 2. Approving a design closes ONLY that Design Zone task.
+    // 3. The parent event task closes ONLY when ALL design tasks for that event are Completed.
+    if (mergedRecord && (justProofreadApproved || (!isSocialMediaDesign(mergedRecord, existingTasks) && isDesignProofreadApproved(mergedRecord)))) {
+      try {
+        const isSocial = isSocialMediaDesign(mergedRecord, existingTasks);
+        const nowIso = new Date().toISOString();
+        const designZoneTaskId = [mergedRecord.sourceTaskId, mergedRecord.linkedTaskId].find((tid) => {
+          if (!tid) return false;
+          const t = existingTasks.find((task: any) => task.id === tid);
+          return t && !isParentEventTask(t) && !isCaptionOrPostingTask(t);
+        });
+
+        await mutateCollection<any>('tasks', (currentTasks) => {
+          if (!Array.isArray(currentTasks) || currentTasks.length === 0) return currentTasks;
+          let changed = false;
+          let nextTasks = currentTasks.map((t: any) => {
+            // Close leftover caption/posting tasks for non-Social-Media designs
+            if (!isSocial && isCaptionOrPostingTask(t)) {
+              const linkedToThisDesign =
+                t.designId === id ||
+                t.id === mergedRecord.captionTaskId ||
+                t.id === mergedRecord.captionApprovalTaskId ||
+                t.id === mergedRecord.postingInstagramTaskId ||
+                t.id === mergedRecord.postingLinkedinTaskId;
+              if (linkedToThisDesign && t.status !== 'Completed') {
+                changed = true;
+                return { ...t, status: 'Completed', completedAt: t.completedAt || nowIso };
+              }
+            }
+
+            // Close ONLY this design's Design Zone task on proofread approval
+            if (justProofreadApproved && designZoneTaskId && t.id === designZoneTaskId && t.status !== 'Completed') {
+              changed = true;
+              return { ...t, status: 'Completed', completedAt: t.completedAt || nowIso };
+            }
+            return t;
+          });
+
+          // Parent event task rule: close ONLY when ALL design tasks for that event are Completed
+          if (mergedRecord.eventId) {
+            const eventDesignTasks = nextTasks.filter((t: any) => t.eventId === mergedRecord.eventId && isDesignZoneTask(t));
+            if (eventDesignTasks.length > 0) {
+              const allDesignTasksDone = eventDesignTasks.every((t: any) => t.status === 'Completed');
+              nextTasks = nextTasks.map((t: any) => {
+                if (t.eventId === mergedRecord.eventId && isParentEventTask(t)) {
+                  if (allDesignTasksDone && t.status !== 'Completed') {
+                    changed = true;
+                    return { ...t, status: 'Completed', completedAt: t.completedAt || nowIso };
+                  }
+                  if (!allDesignTasksDone && t.status === 'Completed' && t.id === mergedRecord.linkedTaskId) {
+                    // Revert if a sibling caller prematurely closed the parent event task
+                    changed = true;
+                    return { ...t, status: 'In Progress' };
+                  }
+                }
+                return t;
+              });
+            }
+          }
+
+          return changed ? nextTasks : currentTasks;
+        });
+      } catch (taskErr) {
+        console.error('[designs-api] Design task sync failed:', taskErr);
+      }
     }
 
     // Resolve any still-pending fan-out rows this design's submission raised
@@ -399,7 +518,7 @@ export async function PATCH(
       }
     }
 
-    return NextResponse.json(mergedRecord || updated.find((d: any) => d.id === id));
+    return NextResponse.json(normalizeDesignRecord(mergedRecord || updated.find((d: any) => d.id === id), existingTasks));
   } catch (err: any) {
     return apiError(err, 'designs-id-api-patch', 500);
   }

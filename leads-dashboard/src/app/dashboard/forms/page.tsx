@@ -531,20 +531,20 @@ export default function FormsBuilderPage() {
         slug: formattedSlug,
         description,
         closeAt: fromLocalInput(closeAt),
-        headerText: headerText.trim() || undefined,
-        headerImageUrl: headerImageUrl || undefined,
-        headerPosX: headerImageUrl ? headerFraming.posX : undefined,
-        headerPosY: headerImageUrl ? headerFraming.posY : undefined,
-        headerZoom: headerImageUrl ? headerFraming.zoom : undefined,
-        headerHeight: headerImageUrl ? headerFraming.height : undefined,
-        backgroundImageUrl: backgroundImageUrl || undefined,
-        backgroundBlur: backgroundImageUrl ? backgroundBlur : undefined,
-        backgroundDim: backgroundImageUrl ? backgroundDim : undefined,
+        headerText: headerText.trim() || null,
+        headerImageUrl: headerImageUrl || null,
+        headerPosX: headerImageUrl ? headerFraming.posX : null,
+        headerPosY: headerImageUrl ? headerFraming.posY : null,
+        headerZoom: headerImageUrl ? headerFraming.zoom : null,
+        headerHeight: headerImageUrl ? headerFraming.height : null,
+        backgroundImageUrl: backgroundImageUrl || null,
+        backgroundBlur: backgroundImageUrl ? backgroundBlur : null,
+        backgroundDim: backgroundImageUrl ? backgroundDim : null,
         committee,
         fields,
-        eventId: eventId || undefined,
-        eventName: linkedEvent?.title,
-      };
+        eventId: eventId || null,
+        eventName: linkedEvent?.title || null,
+      } as any;
       const approval = getFormApprovalRequirement(user, 'EDIT');
       if (approval.requiresApproval) {
         submitFormEdit(editingForm.id, changes, user?.name || 'User', user?.email || '', {

@@ -1,10 +1,14 @@
 import { NextResponse } from 'next/server';
-import { readCollection, mutateCollection } from '@/lib/server-db';
+import { readCollection, mutateCollection, moveEventBudgetsToDate } from '@/lib/server-db';
 import { dispatchCommitteeRosterEmails } from '@/lib/committee-roster-email';
 import { fanOutAutoApproval, resolveCustomApprovalPanel } from '@/lib/approval-sync';
 import { requireSession } from '@/lib/session';
 import { apiError } from '@/lib/api-error';
 import { gateEventAction, holdEditForApproval, stampPendingCreate, changedKeys, isPendingState } from '@/lib/approval-gate';
+
+function isDeletedEventId(deletedIds: any[], id: string): boolean {
+  return (deletedIds || []).some((x: any) => (typeof x === 'string' ? x : x?.id) === id);
+}
 
 const PENDING_APPROVAL_MESSAGE: Record<string, string> = {
   pending_create: 'This event was created and needs sign-off from the Centre Head, Advisor, or GG Campus Events Head before it goes live.',
@@ -71,7 +75,13 @@ export async function POST(request: Request) {
     // the approvalStatus the browser chose to send (a stale policy cache used to let creations go straight through).
     const stored = (await readCollection<any>('events')).find((e: any) => e.id === item.id);
     if (!stored) {
+      if (item.id && isDeletedEventId(await readCollection<any>('deletedEventIds'), item.id)) {
+        return NextResponse.json({ error: 'This event has been deleted and cannot be restored.' }, { status: 410 });
+      }
       // never trust an approvalStatus the browser put on a NEW record ("approved" would skip sign-off entirely)
+      delete item.approvalStatus;
+      delete item.decidedBy;
+      delete item.decidedAt;
       const gate = await gateEventAction(actor, 'CREATE');
       if (!gate.allowed) {
         return NextResponse.json({ error: "You don't have permission to create events." }, { status: 403 });
@@ -143,6 +153,18 @@ export async function POST(request: Request) {
     // Automated email to newly appointed committee members (diffed against the
     // previous record so an upsert doesn't re-email existing members).
     if (created) {
+      if (
+        previous &&
+        created.startDate &&
+        created.startDate !== previous.startDate &&
+        created.approvalStatus !== 'pending_edit'
+      ) {
+        try {
+          await moveEventBudgetsToDate(created.id, created.startDate, created.title);
+        } catch (budgetErr) {
+          console.error('[events-api] Failed to move event budgets:', budgetErr);
+        }
+      }
       try {
         await dispatchCommitteeRosterEmails(previous, created);
       } catch (emailErr) {

@@ -30,8 +30,14 @@ export async function POST(request: Request) {
     // Locked defaults are enforced here as well as in the browser: whatever the respondent's client sent for a
     // locked, pre-filled question is replaced by the form's own value.
     const form = (await readCollection<any>('forms')).find((f: any) => f.id === item.formId);
+    if (!form) {
+      return NextResponse.json({ error: 'Form not found.' }, { status: 404 });
+    }
+    if (form.approvalStatus === 'pending_create' || form.approvalStatus === 'rejected') {
+      return NextResponse.json({ error: 'This form is not yet approved for public submissions.' }, { status: 403 });
+    }
     // Past the form's close time: refuse the response so a tab left open (or a direct API call) can't submit late.
-    if (form && isFormClosed(form)) {
+    if (isFormClosed(form)) {
       return NextResponse.json({ error: 'This form is currently closed.', code: 'FORM_CLOSED' }, { status: 410 });
     }
     if (form && Array.isArray(form.fields)) {

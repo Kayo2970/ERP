@@ -326,8 +326,8 @@ export default function SettingsPage() {
         triggerError('Enter your current password to set a new one.');
         return;
       }
-      if (newPassword.length < 4) {
-        triggerError('New password must be at least 4 characters.');
+      if (newPassword.length < 8) {
+        triggerError('New password must be at least 8 characters.');
         return;
       }
       if (newPassword !== confirmPassword) {

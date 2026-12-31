@@ -3,6 +3,8 @@ import { mutateCollection, readCollection } from '@/lib/server-db';
 import { isPassArchived } from '@/lib/pass-retention';
 import { requireSession } from '@/lib/session';
 import { apiError } from '@/lib/api-error';
+import { getAccessLevelSettingsServer } from '@/lib/permissions-server';
+import { canScanOrCheckInPass } from '@/lib/event-pass-permissions';
 import {
   EventPassItem,
   PassAttendanceRecord,
@@ -18,6 +20,10 @@ import {
 export async function POST(request: Request) {
   try {
     const sessionUser = await requireSession(request);
+    const settings = await getAccessLevelSettingsServer();
+    if (!canScanOrCheckInPass(sessionUser, settings)) {
+      return NextResponse.json({ error: "You don't have permission to check in event passes." }, { status: 403 });
+    }
     const { passId, days, allowOutOfWindow } = (await request.json()) as {
       passId?: string;
       days?: string[];
@@ -38,6 +44,10 @@ export async function POST(request: Request) {
       const existing = current[idx];
       if (isPassArchived(existing, eventRows.find((e: any) => e.id === existing.eventId))) {
         result = { error: 'This pass has expired.' };
+        return current;
+      }
+      if (existing.approvalStatus === 'pending_create') {
+        result = { error: 'Contact supervisor — this pass is still awaiting approval.' };
         return current;
       }
       if (existing.status === 'Cancelled') {

@@ -27,6 +27,16 @@ export async function PATCH(
       String(existing.submittedByEmail).toLowerCase() === String(actor.email).toLowerCase()
     );
 
+    // Nobody can mark their own budget Approved or change an approved amount, even with a direct request.
+    const changesApprovedAmount = 'approvedAmount' in updates && updates.approvedAmount !== existing?.approvedAmount;
+    const changesStatusToApproved = updates.status === 'Approved' && existing?.status !== 'Approved';
+    if (isSubmitter && (changesStatusToApproved || changesApprovedAmount)) {
+      return NextResponse.json(
+        { error: 'You cannot approve your own budget or change its approved amount.' },
+        { status: 403 }
+      );
+    }
+
     // Figure out which stage this PATCH is actioning from the body shape —
     // see decideBudget()/verifyBudgetByCentreHead()/updateBudget() in
     // local-data.ts, the only client write paths that hit this route.

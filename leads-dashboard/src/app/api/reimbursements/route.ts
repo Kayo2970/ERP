@@ -32,6 +32,16 @@ export async function POST(request: Request) {
 
     const id = item.id || 'reim_' + Date.now();
     item.id = id;
+    // Server-enforced initial workflow state: new claims always start Pending
+    // with no approved amount or reviewer sign-off regardless of request body.
+    item.status = 'Pending';
+    delete item.approvedAmount;
+    delete item.centreHeadVerified;
+    delete item.centreHeadVerifiedBy;
+    delete item.centreHeadVerifiedAt;
+    delete item.firstPassReviewer;
+    delete item.finalApprover;
+    delete item.decidedAt;
 
     // Persist each receipt as a real file on disk under data/uploads/ instead of
     // keeping its full base64 payload inline in reimbursements.json.

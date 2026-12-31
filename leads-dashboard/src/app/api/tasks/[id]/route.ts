@@ -5,9 +5,23 @@ import { enqueueTaskEmailNotification } from '@/lib/task-email-queue';
 import { deleteStoredFilesForRecord } from '@/lib/file-storage';
 import { fanOutAutoApproval, cascadeCloseAutoApprovals, deleteLinkedApprovalRequests, resolveCustomApprovalPanel } from '@/lib/approval-sync';
 import { requireSession, requirePermission, ForbiddenError } from '@/lib/session';
-import { canDeleteTask, getAccessLevelSettingsServer, isEventsHeadGgCampus } from '@/lib/permissions-server';
+import {
+  canDeleteTask,
+  canCreateTask,
+  canEditTask,
+  getAccessLevelSettingsServer,
+  isCentreHead,
+  isBaseLeadership,
+  isHeadOfEvents,
+  isEventsHeadGgCampus,
+  isEventsHeadRtcCampus,
+  isModuleViewOnly,
+  isTaskAssignee,
+  isSocialMediaPostTask,
+  isSocialMediaHeadOrSrHead,
+} from '@/lib/permissions-server';
 import { apiError } from '@/lib/api-error';
-import { gateTaskAction, taskEditKeys, holdEditForApproval, classifyApprovalUpdate, canDecidePending } from '@/lib/approval-gate';
+import { gateTaskAction, taskEditKeys, holdEditForApproval, stampPendingCreate, classifyApprovalUpdate, canDecidePending, isSystemTask } from '@/lib/approval-gate';
 
 const PENDING_APPROVAL_MESSAGE: Record<string, string> = {
   pending_create: 'This task needs sign-off from the Centre Head, Advisor, or GG Campus Events Head before it is allotted.',
@@ -46,17 +60,58 @@ export async function PATCH(
         );
       }
     }
-    if (classifyApprovalUpdate(storedTask, updates) === 'decision') {
+    if (!storedTask) {
+      if (!isSystemTask(updates)) {
+        if (actor.tier !== 1 && (isModuleViewOnly(actor, 'TASKS') || !canCreateTask(actor, settings))) {
+          return NextResponse.json({ error: "You don't have permission to create tasks." }, { status: 403 });
+        }
+        delete updates.approvalStatus;
+        delete updates.decidedBy;
+        delete updates.decidedAt;
+        const createGate = await gateTaskAction(actor, 'CREATE');
+        if (createGate.requiresApproval) stampPendingCreate(updates, createGate, actor);
+      }
+    } else if (classifyApprovalUpdate(storedTask, updates) === 'decision') {
       if (!(await canDecidePending(storedTask, actor, isEventsHeadGgCampus))) {
         throw new ForbiddenError('You are not authorized to decide this task — it needs sign-off from the designated approver.');
       }
     } else {
+      if (!isSystemTask(storedTask)) {
+        if (actor.tier !== 1 && isModuleViewOnly(actor, 'TASKS')) {
+          return NextResponse.json({ error: 'Tasks are view-only for your account.' }, { status: 403 });
+        }
+        const actorEmailLower = actor.email ? actor.email.toLowerCase() : '';
+        const isCreator =
+          (actor.name && storedTask.creatorName === actor.name) ||
+          (actorEmailLower && storedTask.submittedByEmail && String(storedTask.submittedByEmail).toLowerCase() === actorEmailLower);
+        const canModify =
+          actor.tier === 1 ||
+          isCentreHead(actor, settings) ||
+          isBaseLeadership(actor, settings) ||
+          isHeadOfEvents(actor) ||
+          isEventsHeadGgCampus(actor) ||
+          isEventsHeadRtcCampus(actor) ||
+          canEditTask(actor, settings) ||
+          isCreator ||
+          (isSocialMediaPostTask(storedTask) && isSocialMediaHeadOrSrHead(actor)) ||
+          (await isTaskAssignee(storedTask, actor));
+        if (!canModify) {
+          return NextResponse.json({ error: "You don't have permission to modify this task." }, { status: 403 });
+        }
+      }
       const editKeys = taskEditKeys(updates);
-      if (editKeys.length > 0 && storedTask && !PENDING_STATES.has(storedTask.approvalStatus)) {
+      if (editKeys.length > 0 && !PENDING_STATES.has(storedTask.approvalStatus) && !isSystemTask(storedTask)) {
         const gate = await gateTaskAction(actor, 'EDIT');
         if (gate.requiresApproval) holdEditForApproval(storedTask, updates, editKeys, gate, actor);
       }
     }
+
+    // Reopening a completed task MUST clear the old completion date.
+    const isReopening = storedTask?.status === 'Completed' && updates.status && updates.status !== 'Completed';
+    if (isReopening) {
+      delete updates.completedAt;
+    }
+
     // Upsert: if this id isn't in the server's collection yet (e.g. client-bundled
     // sample/seed data never POSTed), create it instead of 404ing and silently
     // dropping the edit.
@@ -67,7 +122,11 @@ export async function PATCH(
       previous = current[idx];
 
       const next = [...current];
-      next[idx] = { ...next[idx], ...updates };
+      const merged = { ...next[idx], ...updates };
+      if (previous?.status === 'Completed' && merged.status !== 'Completed') {
+        delete merged.completedAt;
+      }
+      next[idx] = merged;
       return next;
     });
     const result = updated.find((t: any) => t.id === id);

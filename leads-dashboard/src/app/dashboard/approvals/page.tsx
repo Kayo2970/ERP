@@ -25,7 +25,8 @@ import {
   Sparkles,
   LayoutTemplate,
   History,
-  Ticket
+  Ticket,
+  Trash2
 } from 'lucide-react';
 import {
   getApprovalRequests,
@@ -58,7 +59,7 @@ import {
   PublicFormItem,
   Member,
 } from '@/lib/local-data';
-import { isEventsHeadGgCampus } from '@/lib/permissions';
+import { isEventsHeadGgCampus, isCentreHead, isAdvisor } from '@/lib/permissions';
 import { reconcilePassesFromServer } from '@/lib/local-data';
 import { EmptyState } from '@/components/ui/empty-state';
 import { decideProposal } from '@/lib/proposals-client';
@@ -101,6 +102,7 @@ export default function ApprovalsPage() {
   const [user, setUser] = useState<any>(null);
   const [tab, setTab] = useState<Tab>('inbox');
   const [successMsg, setSuccessMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
   const [decisionNoteFor, setDecisionNoteFor] = useState<{ id: string; decision: 'approved' | 'rejected' } | null>(null);
   const [decisionNoteInput, setDecisionNoteInput] = useState('');
   const [overviewModalRequest, setOverviewModalRequest] = useState<ApprovalRequest | null>(null);
@@ -203,11 +205,18 @@ export default function ApprovalsPage() {
   }, []);
 
   const triggerSuccess = (msg: string) => {
+    setErrorMsg('');
     setSuccessMsg(msg);
     setTimeout(() => setSuccessMsg(''), 4000);
   };
+  const triggerError = (msg: string) => {
+    setSuccessMsg('');
+    setErrorMsg(msg);
+    setTimeout(() => setErrorMsg(''), 6000);
+  };
 
   const isSuperUser = user?.tier === 1;
+  const canAdminDelete = !!(user && (isSuperUser || isCentreHead(user) || isAdvisor(user)));
   const inboxRequestsRaw = requests.filter(r => user && (r.targetMemberId === user.id || isSuperUser));
 
   const inboxRequests = isSuperUser
@@ -231,7 +240,7 @@ export default function ApprovalsPage() {
 
   const directlyResolvable = (type: ApprovalRequest['entityType']) => type === 'task' || type === 'event' || type === 'announcement' || type === 'form' || type === 'event-report' || type === 'event-pass' || type === 'proposal';
 
-  const handleDecide = (id: string, decision: 'approved' | 'rejected', note?: string) => {
+  const handleDecide = async (id: string, decision: 'approved' | 'rejected', note?: string) => {
     const req = requests.find(r => r.id === id);
     const actorName = user?.name || 'User';
 
@@ -243,8 +252,14 @@ export default function ApprovalsPage() {
       } else if (req.entityType === 'announcement') {
         decision === 'approved' ? approveAnnouncement(req.entityId, actorName, note) : rejectAnnouncement(req.entityId, actorName);
       } else if (req.entityType === 'proposal') {
-        // Proposals live behind a permission-checked API, not localStorage — decide it server-side.
-        decideProposal(req.entityId, decision === 'approved' ? 'Approved' : 'Rejected', note).catch(err => console.error('[approvals] proposal decision failed:', err));
+        // Proposals live behind a permission-checked API, not localStorage — await the server result before closing the request.
+        try {
+          await decideProposal(req.entityId, decision === 'approved' ? 'Approved' : 'Rejected', note);
+        } catch (err: any) {
+          console.error('[approvals] proposal decision failed:', err);
+          triggerError(err?.message || 'Could not save proposal decision. Please try again.');
+          return;
+        }
       } else if (req.entityType === 'form') {
         decision === 'approved' ? approveForm(req.entityId, actorName, note) : rejectForm(req.entityId, actorName, note);
       } else if (req.entityType === 'event-report') {
@@ -268,6 +283,26 @@ export default function ApprovalsPage() {
     deleteApprovalRequest(id, user?.name || 'User');
     setOverviewModalRequest(null);
     triggerSuccess('Request withdrawn.');
+  };
+
+  const handleDeleteRequest = (req: ApprovalRequest) => {
+    const isPending = req.status === 'pending';
+    const msg = isPending
+      ? `Delete this pending request for "${req.entityTitle}"? Every approver's copy will be removed, and if the item has not been approved yet it will also be deleted.`
+      : `Delete this decided request record for "${req.entityTitle}"? The approved/decided item itself will NOT be deleted.`;
+    if (!window.confirm(msg)) return;
+
+    deleteApprovalRequest(req.id, user?.name || 'User');
+    // Immediately remove every approver's copy from local view to match server cleanup.
+    setRequests(prev => prev.filter(r => {
+      if (r.id === req.id) return false;
+      if (req.entityType && req.entityId && r.entityType === req.entityType && r.entityId === req.entityId && r.status === req.status) {
+        return false;
+      }
+      return true;
+    }));
+    setOverviewModalRequest(null);
+    triggerSuccess(isPending ? 'Request and pending copies deleted.' : 'Request record deleted.');
   };
 
   // Helper to resolve entity payload for inspection
@@ -315,6 +350,12 @@ export default function ApprovalsPage() {
         <div className="flex items-center gap-3 p-4 bg-success/15 border border-success/20 rounded-2xl text-theme-text-primary text-xs animate-in fade-in duration-300">
           <Check className="h-5 w-5 text-success shrink-0" />
           <span>{successMsg}</span>
+        </div>
+      )}
+      {errorMsg && (
+        <div className="flex items-center gap-3 p-4 bg-danger/15 border border-danger/25 rounded-2xl text-danger text-xs animate-in fade-in duration-300">
+          <X className="h-5 w-5 text-danger shrink-0" />
+          <span>{errorMsg}</span>
         </div>
       )}
 
@@ -608,12 +649,22 @@ export default function ApprovalsPage() {
                       )
                     )}
 
-                    {tab === 'sent' && req.status === 'pending' && (
+                    {tab === 'sent' && req.status === 'pending' && !canAdminDelete && (
                       <button
                         onClick={() => handleWithdraw(req.id)}
                         className="px-2.5 py-1 bg-theme-border/30 hover:bg-theme-border/50 text-theme-text-primary font-semibold rounded-lg transition-all text-[11px] cursor-pointer"
                       >
                         Withdraw
+                      </button>
+                    )}
+
+                    {canAdminDelete && (
+                      <button
+                        onClick={() => handleDeleteRequest(req)}
+                        className="flex items-center gap-1 px-2 py-1 bg-danger/10 hover:bg-danger/20 text-danger font-semibold rounded-lg transition-all text-[11px] cursor-pointer"
+                        title={req.status === 'pending' ? 'Delete request (removes all copies and unapproved item)' : 'Delete request record (keeps approved item)'}
+                      >
+                        <Trash2 className="h-3 w-3" /> Delete
                       </button>
                     )}
                   </div>

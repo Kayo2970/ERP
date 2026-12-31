@@ -20,7 +20,8 @@ import { getRatings, getMembers, getEvents, getTasks, getEventReports, RatingIte
 import { groupScoredReportsBySubmitter } from '@/lib/report-scoring';
 import { getRatingColor } from '@/lib/design-tokens';
 import { buildStudentFinalScores } from '@/lib/final-score';
-import { canViewRating, isFaculty, isSocialMediaTeamMember } from '@/lib/permissions';
+import { canViewRating, isFaculty, isSocialMediaTeamMember, isBaseLeadership, isCentreHead, isAdvisor, isHeadRole, hasCapability, hasModuleViewAllGrant } from '@/lib/permissions';
+import { toCsvRow, downloadCsv } from '@/lib/csv';
 import type { ReportType } from '@/lib/report-generator';
 import { BarChart3, Download, FileText, Star, Loader2 } from 'lucide-react';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -222,6 +223,16 @@ export default function ReportsPage() {
   // Report Writing Final Score — same decay-weighted calculation as the Ratings page's leaderboard (report-scoring.ts),
   // narrowed by this page's division / member / period filters. Faculty are excluded inside groupScoredReportsBySubmitter.
   const myEmail = (user?.email || '').toLowerCase();
+  const myName = (user?.name || '').toLowerCase();
+  const canSeeAllReportWriting = !!user && (
+    isBaseLeadership(user) ||
+    isCentreHead(user) ||
+    isAdvisor(user) ||
+    isHeadRole(user) ||
+    hasCapability(user, 'VIEW_ALL_REPORTS') ||
+    hasModuleViewAllGrant(user, 'RATINGS') ||
+    hasModuleViewAllGrant(user, 'REPORTS')
+  );
   const reportWritingScores = groupScoredReportsBySubmitter(
     eventReports.filter(r => {
       if (!isWithinPeriod(r.submittedAt, periodFilter)) return false;
@@ -231,8 +242,13 @@ export default function ReportsPage() {
       );
       if (selectedDivision !== 'ALL' && submitter?.division !== selectedDivision) return false;
       if (selectedTarget !== 'All' && (r.submittedBy || '').toLowerCase() !== selectedTarget.toLowerCase()) return false;
-      // A single-person view (a student looking at their own data) only ever shows that person's report scores.
-      if (personalSubject) {
+      // Members who cannot view everyone's reports (including those with no ratings yet) only ever see their own report scores.
+      if (!canSeeAllReportWriting) {
+        const isSelf = (!!myEmail && (r.submittedByEmail || '').toLowerCase() === myEmail) ||
+          (!!myName && (r.submittedBy || '').toLowerCase() === myName);
+        if (!isSelf) return false;
+      } else if (personalSubject) {
+        // A single-person view (e.g. a member filtered down to one person) only shows that person's report scores.
         const isThem = (r.submittedBy || '').toLowerCase() === personalSubject.toLowerCase() ||
           (!!myEmail && onlyOwnData && (r.submittedByEmail || '').toLowerCase() === myEmail);
         if (!isThem) return false;
@@ -289,19 +305,27 @@ export default function ReportsPage() {
       return;
     }
     
-    let csvContent = 'Student Member,Task Deliverable,Event,Rater,Month,Quality,Timeliness,Initiative,Collaboration,Overall Score,Evaluation Date,Remarks\n';
-    filteredRatings.forEach(r => {
-      csvContent += `"${r.targetName}","${r.taskTitle}","${r.eventName || ''}","${r.raterName}","${r.createdAt?.slice(0, 7) || ''}",${r.quality},${r.timeliness},${r.initiative},${r.collaboration},${r.overallScore},"${r.createdAt}","${[r.lateNote, r.notes].filter(Boolean).join(' | ').replace(/"/g, '""')}"\n`;
-    });
+    const header = toCsvRow([
+      'Student Member', 'Task Deliverable', 'Event', 'Rater', 'Month',
+      'Quality', 'Timeliness', 'Initiative', 'Collaboration', 'Overall Score',
+      'Evaluation Date', 'Remarks',
+    ]);
+    const rows = filteredRatings.map(r => toCsvRow([
+      r.targetName,
+      r.taskTitle,
+      r.eventName || '',
+      r.raterName,
+      r.createdAt?.slice(0, 7) || '',
+      r.quality,
+      r.timeliness,
+      r.initiative,
+      r.collaboration,
+      r.overallScore,
+      r.createdAt,
+      [r.lateNote, r.notes].filter(Boolean).join(' | '),
+    ]));
 
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', 'leads_task_performance_report.csv');
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    downloadCsv('leads_task_performance_report.csv', [header, ...rows].join('\n'));
   };
 
   // The personal layout has no "student-wise" section — fall back to the complete report.

@@ -37,8 +37,8 @@ import { RequestApprovalModal } from '@/components/request-approval-modal';
 import { SearchableSelect } from '@/components/searchable-select';
 import {
   getDesigns,
+  saveDesigns,
   addDesign,
-  updateDesignReview,
   updateDesignStyleReview,
   updateDesignFile,
   deleteDesign,
@@ -47,12 +47,9 @@ import {
   isApprovedEvent,
   addEvent,
   getTasks,
+  saveTasks,
   updateTask,
   isTaskAssignee,
-  submitDesignCaptions,
-  reviewDesignCaptions,
-  completeDesignPosting,
-  resolveDesignReviewer,
   getEligibleFacultyProofreaders,
   DesignSubmissionItem,
   Member,
@@ -61,7 +58,28 @@ import {
   OcrScanResult,
   authHeaders
 } from '@/lib/local-data';
-import { canViewAllDesigns, isDesignHead, isCentreHead, canManageCanvaLibrary, hasCapability, canReviewDesignProofread } from '@/lib/permissions';
+import {
+  canViewAllDesigns,
+  isDesignHead,
+  isCentreHead,
+  canManageCanvaLibrary,
+  hasCapability,
+  canReviewDesignProofread,
+  isSocialMediaTeamMember,
+  isSocialMediaHeadOrSrHead,
+} from '@/lib/permissions';
+import {
+  isSocialMediaDesign,
+  isDesignProofreadApproved,
+  getEffectiveWorkflowStage,
+  normalizeCaptionStatus,
+  normalizeDesignRecord,
+  getDesignCurrentStep,
+  getDaysRemainingSafe,
+  isDesignExpiredSafe,
+  formatSafeDate,
+  getDefaultProofreaders,
+} from '@/lib/design-workflow';
 import { parseCsvLine, splitCsvLines, toCsvRow, downloadCsv } from '@/lib/csv';
 
 /** Renders an OCR scan's flagged spelling issues + extracted text preview. Advisory only. */
@@ -292,24 +310,17 @@ export default function DesignPortalPage() {
   const eligibleFaculty = React.useMemo(() => getEligibleFacultyProofreaders(members), [members]);
   const [selectedProofreaderIds, setSelectedProofreaderIds] = useState<string[]>([]);
   const [proofreaderSearch, setProofreaderSearch] = useState<string>('');
+  const hasInitializedProofreaders = useRef(false);
 
-  // Pre-populate with Centre Head and Advisor by default (Social Media Heads are optional)
+  // Pre-populate with Centre Head and Advisor by default once on load
+  // (submitter can untick either one, keeping at least one).
   useEffect(() => {
-    if (selectedProofreaderIds.length === 0 && eligibleFaculty.length > 0) {
-      const defaultSelected = eligibleFaculty.filter(f => {
-        const roleLower = (f.role || '').toLowerCase();
-        return (
-          roleLower.includes('centre head') ||
-          roleLower.includes('center head') ||
-          roleLower.includes('advisor') ||
-          f.tier === 2
-        );
-      });
-      const defaultIds = defaultSelected.length > 0
-        ? defaultSelected.map(f => f.id)
-        : eligibleFaculty.map(f => f.id);
-      setSelectedProofreaderIds(defaultIds);
+    if (hasInitializedProofreaders.current || eligibleFaculty.length === 0) return;
+    const defaultSelected = getDefaultProofreaders(eligibleFaculty);
+    if (defaultSelected.length > 0) {
+      setSelectedProofreaderIds(defaultSelected.map(f => f.id));
     }
+    hasInitializedProofreaders.current = true;
   }, [eligibleFaculty]);
   // Reading the file into base64 happens asynchronously (FileReader), separately
   // from the "Uploading..." server round-trip — both get their own progress state
@@ -361,57 +372,146 @@ export default function DesignPortalPage() {
   const [hasOpenedHighlight, setHasOpenedHighlight] = useState(false);
 
   // Inspector modal tabs — replaces the old single long-scrolling panel so
-  // Overview / Proofreading / Style Approval / Social Workflow are each a
+  // Overview / Proofreading / Style Approval (Optional) / Social Workflow are each a
   // focused, short screen instead of one continuous scroll.
   type InspectorTab = 'overview' | 'proofreading' | 'style' | 'workflow';
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('overview');
+  const [workflowError, setWorkflowError] = useState<string>('');
+  const [isSavingWorkflow, setIsSavingWorkflow] = useState<boolean>(false);
 
-  const openInspector = (design: DesignSubmissionItem) => {
-    setSelectedDesign(design);
-    setReviewComments(design.review?.comments || '');
-    setReviewStatus(design.review?.status === 'Changes Requested' ? 'Changes Requested' : 'Proofread Approved');
-    setStyleFeedback(design.styleFeedback || '');
-    setStyleStatus(design.styleStatus === 'Style Rejected' ? 'Style Rejected' : 'Style Approved');
-    setInstaCaptionInput(design.draftInstagramCaption || design.approvedInstagramCaption || '');
-    setLinkedinCaptionInput(design.draftLinkedinCaption || design.approvedLinkedinCaption || '');
+  const syncServerTasks = async () => {
+    try {
+      const res = await fetch('/api/tasks', { headers: authHeaders() });
+      if (res.ok) {
+        const serverTasks = await res.json();
+        if (Array.isArray(serverTasks)) {
+          saveTasks(serverTasks);
+          setTasks(serverTasks);
+          return serverTasks as TaskItem[];
+        }
+      }
+    } catch (err) {
+      console.error('[designs-page] Failed to refresh tasks:', err);
+    }
+    return getTasks();
+  };
+
+  const patchDesignOnServer = async (designId: string, payload: Record<string, any>) => {
+    const res = await fetch(`/api/designs/${encodeURIComponent(designId)}`, {
+      method: 'PATCH',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    const text = await res.text();
+    let data: any = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    if (!res.ok) {
+      throw new Error(data?.error || `Failed to save changes (HTTP ${res.status}).`);
+    }
+    const updatedDesign = normalizeDesignRecord(data as DesignSubmissionItem, tasks);
+    const nextDesigns = getDesigns().map(d => (d.id === designId ? { ...d, ...updatedDesign } : d));
+    saveDesigns(nextDesigns);
+    setDesigns(nextDesigns);
+    setSelectedDesign(updatedDesign);
+    return updatedDesign;
+  };
+
+  const openInspector = (design: DesignSubmissionItem, initialTab: InspectorTab = 'overview') => {
+    const normalized = normalizeDesignRecord(design, tasks);
+    const isSocial = isSocialMediaDesign(normalized, tasks);
+    const safeTab: InspectorTab = initialTab === 'workflow' && !isSocial ? 'overview' : initialTab;
+    setSelectedDesign(normalized);
+    setReviewComments(normalized.review?.comments || '');
+    setReviewStatus(normalized.review?.status === 'Changes Requested' ? 'Changes Requested' : 'Proofread Approved');
+    setStyleFeedback(normalized.styleFeedback || '');
+    setStyleStatus(normalized.styleStatus === 'Style Rejected' ? 'Style Rejected' : 'Style Approved');
+    setInstaCaptionInput(normalized.draftInstagramCaption || normalized.approvedInstagramCaption || '');
+    setLinkedinCaptionInput(normalized.draftLinkedinCaption || normalized.approvedLinkedinCaption || '');
     setCaptionReviewApproved(true);
-    setCaptionReviewCommentsInput(design.captionReviewComments || '');
+    setCaptionReviewCommentsInput(normalized.captionReviewComments || '');
     setShowExtractedText(false);
     setReplaceOcrScanResult(null);
     setReplaceScanError('');
-    setInspectorTab('overview');
+    setWorkflowError('');
+    setInspectorTab(safeTab);
     setShowInspectorModal(true);
   };
 
-  const handleSubmitCaptions = (e: React.FormEvent) => {
+  const handleSubmitCaptions = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedDesign || !user || !instaCaptionInput.trim()) return;
-    const updated = submitDesignCaptions(selectedDesign.id, instaCaptionInput.trim(), linkedinCaptionInput.trim(), user.name);
-    if (updated) {
-      setSelectedDesign(updated);
-      setDesigns(getDesigns());
-      setTasks(getTasks());
+    if (!isSocialMediaDesign(selectedDesign, tasks)) return;
+    setWorkflowError('');
+    setIsSavingWorkflow(true);
+    try {
+      await patchDesignOnServer(selectedDesign.id, {
+        draftInstagramCaption: instaCaptionInput.trim(),
+        draftLinkedinCaption: linkedinCaptionInput.trim(),
+        workflowStage: 'caption_approval',
+        captionStatus: 'pending_approval',
+      });
+      await syncServerTasks();
+    } catch (err: any) {
+      setWorkflowError(err?.message || 'Failed to submit captions.');
+    } finally {
+      setIsSavingWorkflow(false);
     }
   };
 
-  const handleReviewCaptions = (e: React.FormEvent) => {
+  const handleReviewCaptions = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedDesign || !user) return;
-    const updated = reviewDesignCaptions(selectedDesign.id, captionReviewApproved, captionReviewCommentsInput.trim(), user.name);
-    if (updated) {
-      setSelectedDesign(updated);
-      setDesigns(getDesigns());
-      setTasks(getTasks());
+    if (!isSocialMediaDesign(selectedDesign, tasks)) return;
+    setWorkflowError('');
+    setIsSavingWorkflow(true);
+    try {
+      if (captionReviewApproved) {
+        await patchDesignOnServer(selectedDesign.id, {
+          approvedInstagramCaption: selectedDesign.draftInstagramCaption || instaCaptionInput.trim(),
+          approvedLinkedinCaption: selectedDesign.draftLinkedinCaption || linkedinCaptionInput.trim(),
+          workflowStage: 'posting_required',
+          captionStatus: 'approved',
+          captionReviewComments: captionReviewCommentsInput.trim(),
+          postingInstagramDone: false,
+          postingLinkedinDone: false,
+        });
+      } else {
+        await patchDesignOnServer(selectedDesign.id, {
+          workflowStage: 'caption_required',
+          captionStatus: 'changes_requested',
+          captionReviewComments: captionReviewCommentsInput.trim(),
+        });
+      }
+      await syncServerTasks();
+    } catch (err: any) {
+      setWorkflowError(err?.message || 'Failed to save caption review.');
+    } finally {
+      setIsSavingWorkflow(false);
     }
   };
 
-  const handleCompletePosting = (platform: 'instagram' | 'linkedin') => {
+  const handleCompletePosting = async (platform: 'instagram' | 'linkedin') => {
     if (!selectedDesign || !user) return;
-    const updated = completeDesignPosting(selectedDesign.id, platform, user.name);
-    if (updated) {
-      setSelectedDesign(updated);
-      setDesigns(getDesigns());
-      setTasks(getTasks());
+    if (!isSocialMediaDesign(selectedDesign, tasks)) return;
+    setWorkflowError('');
+    setIsSavingWorkflow(true);
+    try {
+      const nextInstaDone = platform === 'instagram' ? true : Boolean(selectedDesign.postingInstagramDone);
+      const nextLinkedinDone = platform === 'linkedin' ? true : Boolean(selectedDesign.postingLinkedinDone);
+      await patchDesignOnServer(selectedDesign.id, {
+        postingInstagramDone: nextInstaDone,
+        postingLinkedinDone: nextLinkedinDone,
+        workflowStage: nextInstaDone && nextLinkedinDone ? 'completed' : 'posting_required',
+      });
+      await syncServerTasks();
+    } catch (err: any) {
+      setWorkflowError(err?.message || 'Failed to mark posting complete.');
+    } finally {
+      setIsSavingWorkflow(false);
     }
   };
 
@@ -513,10 +613,12 @@ export default function DesignPortalPage() {
   };
 
   const refreshData = () => {
-    setDesigns(getDesigns());
+    const currentTasks = getTasks();
+    const currentDesigns = getDesigns().map(d => normalizeDesignRecord(d, currentTasks));
+    setDesigns(currentDesigns);
     setMembers(getMembers());
     setEvents(getEvents());
-    setTasks(getTasks());
+    setTasks(currentTasks);
   };
 
   useEffect(() => {
@@ -782,21 +884,38 @@ export default function DesignPortalPage() {
     }
   }, [designs, tasks, hasHandledTaskRedirect]);
 
-  const handleSaveReview = (e: React.FormEvent) => {
+  const handleSaveReview = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedDesign) return;
-
-    updateDesignReview(
-      selectedDesign.id,
-      reviewStatus,
-      reviewComments.trim(),
-      user?.name || 'Proofreader'
-    );
-
-    refreshData();
-    setShowInspectorModal(false);
-    setSelectedDesign(null);
-    setReviewComments('');
+    setWorkflowError('');
+    setIsSavingWorkflow(true);
+    try {
+      const isSocial = isSocialMediaDesign(selectedDesign, tasks);
+      const nextReview = {
+        proofreaderId: user?.id || selectedDesign.assignedProofreaderId || 'reviewer',
+        proofreaderName: user?.name || 'Proofreader',
+        status: reviewStatus,
+        comments: reviewComments.trim(),
+        reviewedAt: new Date().toISOString(),
+      };
+      const payload: Record<string, any> = {
+        review: nextReview,
+      };
+      if (reviewStatus === 'Proofread Approved') {
+        payload.workflowStage = isSocial
+          ? (getEffectiveWorkflowStage({ ...selectedDesign, review: nextReview }, tasks) || 'caption_required')
+          : 'completed';
+      }
+      await patchDesignOnServer(selectedDesign.id, payload);
+      await syncServerTasks();
+      setShowInspectorModal(false);
+      setSelectedDesign(null);
+      setReviewComments('');
+    } catch (err: any) {
+      setWorkflowError(err?.message || 'Failed to save proofreading decision.');
+    } finally {
+      setIsSavingWorkflow(false);
+    }
   };
 
   const handleDelete = (id: string, name: string) => {
@@ -810,12 +929,9 @@ export default function DesignPortalPage() {
     }
   };
 
-  // Helper for retention calculation
-  const getDaysRemaining = (expiresAtStr: string) => {
-    const expiresMs = new Date(expiresAtStr).getTime();
-    const nowMs = new Date().getTime();
-    const diffDays = Math.ceil((expiresMs - nowMs) / (1000 * 60 * 60 * 24));
-    return diffDays;
+  // Helper for safe retention calculation
+  const getDaysRemaining = (expiresAtStr?: string) => {
+    return getDaysRemainingSafe(expiresAtStr);
   };
 
   // Canva Link Library — every design-brief task (Tasks module,
@@ -936,23 +1052,24 @@ export default function DesignPortalPage() {
 
   // Filtered designs
   const filteredDesigns = designs.filter(d => {
-    // Search
+    // Search (safe against missing fields on older live AWS records)
+    const q = searchQuery.toLowerCase();
     const matchesSearch =
-      d.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      d.designerName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (d.eventName && d.eventName.toLowerCase().includes(searchQuery.toLowerCase()));
+      (d.title || '').toLowerCase().includes(q) ||
+      (d.designerName || '').toLowerCase().includes(q) ||
+      Boolean(d.eventName && d.eventName.toLowerCase().includes(q));
     if (!matchesSearch) return false;
 
     // Category
     if (categoryFilter !== 'all' && d.category !== categoryFilter) return false;
 
     // Helper to check if current user is an assigned proofreader or eligible reviewer
-    const isDesignActionableByMe = (d: DesignSubmissionItem) => {
+    const isDesignActionableByMe = (design: DesignSubmissionItem) => {
       if (!user) return false;
-      if (Array.isArray(d.assignedProofreaderIds) && d.assignedProofreaderIds.includes(user.id)) return true;
-      if (d.assignedProofreaderEmail === user.email) return true;
-      if (Array.isArray(d.assignedProofreaders) && d.assignedProofreaders.some(p => p.email === user.email || p.id === user.id)) return true;
-      return canReviewDesignProofread(user, d);
+      if (Array.isArray(design.assignedProofreaderIds) && design.assignedProofreaderIds.includes(user.id)) return true;
+      if (design.assignedProofreaderEmail && design.assignedProofreaderEmail === user.email) return true;
+      if (Array.isArray(design.assignedProofreaders) && design.assignedProofreaders.some(p => p.email === user.email || p.id === user.id)) return true;
+      return canReviewDesignProofread(user, design);
     };
 
     // Tabs
@@ -963,7 +1080,7 @@ export default function DesignPortalPage() {
       return isDesignActionableByMe(d) || canViewAllDesigns(user);
     }
     if (activeTab === 'expired') {
-      return d.isExpired;
+      return isDesignExpiredSafe(d);
     }
 
     // Default "all" tab: plain designers only see their own + anything assigned to them or actionable
@@ -978,7 +1095,7 @@ export default function DesignPortalPage() {
   const totalSubmissions = designs.length;
   const pendingProofreads = designs.filter(d => d.proofreadRequested && d.review?.status === 'Pending Proofread').length;
   const approvedDesigns = designs.filter(d => d.review?.status === 'Proofread Approved').length;
-  const expiredCount = designs.filter(d => d.isExpired).length;
+  const expiredCount = designs.filter(d => isDesignExpiredSafe(d)).length;
   // "Assigned to me" means any design awaiting proofread that THIS viewer is assigned to or can act on
   const assignedToMeCount = designs.filter(d =>
     d.proofreadRequested &&
@@ -1464,12 +1581,24 @@ export default function DesignPortalPage() {
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
           {filteredDesigns.map(design => {
             const daysRemaining = getDaysRemaining(design.expiresAt);
+            const expired = isDesignExpiredSafe(design);
+            const hasFile = Boolean(design.fileUrl || design.fileData);
             const isAssignedToMe = Boolean(
               (Array.isArray(design.assignedProofreaderIds) && user?.id && design.assignedProofreaderIds.includes(user.id)) ||
-              design.assignedProofreaderEmail === user?.email ||
+              (design.assignedProofreaderEmail && design.assignedProofreaderEmail === user?.email) ||
               (Array.isArray(design.assignedProofreaders) && user?.email && design.assignedProofreaders.some(p => p.email === user.email || p.id === user?.id)) ||
               canReviewDesignProofread(user, design)
             );
+            const canReviewCaps = Boolean(
+              isAssignedToMe ||
+              isSocialMediaTeamMember(user) ||
+              isSocialMediaHeadOrSrHead(user) ||
+              canViewAllDesigns(user)
+            );
+            const currentStep = getDesignCurrentStep(design, tasks, {
+              canReviewProofread: isAssignedToMe,
+              canReviewCaptions: canReviewCaps,
+            });
 
             return (
               <div
@@ -1479,39 +1608,47 @@ export default function DesignPortalPage() {
                 <div>
                   {/* Top Asset Preview Header */}
                   <div className="relative h-44 bg-white/40 dark:bg-white/5 border-b border-theme-border/20 flex items-center justify-center overflow-hidden">
-                    {(design.fileUrl || design.fileData) && design.fileType.startsWith('image/') ? (
+                    {hasFile && (design.fileType || '').startsWith('image/') ? (
                       <img
                         src={design.fileUrl || design.fileData}
-                        alt={design.title}
+                        alt={design.title || 'Design asset'}
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                       />
+                    ) : expired && !hasFile ? (
+                      <div className="flex flex-col items-center gap-1.5 text-theme-text-secondary px-4 text-center">
+                        <ShieldAlert className="h-8 w-8 text-rose-400/80" />
+                        <span className="text-[11px] font-semibold">File purged after 30 days</span>
+                        <span className="text-[10px] text-muted-foreground">History preserved</span>
+                      </div>
                     ) : (
                       <div className="flex flex-col items-center gap-2 text-theme-text-secondary">
                         <FileText className="h-10 w-10 text-accent/80" />
                         <span className="text-xs font-mono font-medium max-w-[200px] truncate px-2 text-center">
-                          {design.fileName}
+                          {design.fileName || 'No file attached'}
                         </span>
                       </div>
                     )}
 
                     {/* Category Pill */}
                     <span className="absolute top-3 left-3 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-white/90 dark:bg-slate-900/90 backdrop-blur border border-theme-border/30 text-theme-text-primary">
-                      {design.category}
+                      {design.category || 'Other'}
                     </span>
 
                     {/* 30-Day Retention Badge */}
                     <span
                       className={`absolute top-3 right-3 px-2.5 py-0.5 rounded-full text-[10px] font-bold backdrop-blur border ${
-                        design.isExpired || daysRemaining <= 0
+                        expired
                           ? 'bg-rose-500/20 text-rose-600 dark:text-rose-400 border-rose-500/40'
-                          : daysRemaining <= 5
+                          : daysRemaining !== null && daysRemaining <= 5
                           ? 'bg-amber-500/20 text-amber-600 dark:text-amber-400 border-amber-500/40'
                           : 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border-emerald-500/40'
                       }`}
                     >
-                      {design.isExpired || daysRemaining <= 0
-                        ? '30d Expired (Purged)'
-                        : `Expires in ${daysRemaining}d`}
+                      {expired
+                        ? '30d Expired (History)'
+                        : daysRemaining !== null
+                        ? `Expires in ${daysRemaining}d`
+                        : 'Active'}
                     </span>
                   </div>
 
@@ -1519,7 +1656,7 @@ export default function DesignPortalPage() {
                   <div className="p-4 space-y-3">
                     <div className="space-y-1">
                       <h3 className="font-bold text-sm text-theme-text-primary line-clamp-1 group-hover:text-accent transition-colors">
-                        {design.title}
+                        {design.title || 'Untitled Design'}
                       </h3>
                       {design.description && (
                         <p className="text-xs text-theme-text-secondary line-clamp-2">
@@ -1531,7 +1668,7 @@ export default function DesignPortalPage() {
                     {/* Metadata Specs */}
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-theme-text-secondary">
                       <span className="font-mono bg-white/50 dark:bg-white/5 px-2 py-0.5 rounded border border-theme-border/30 font-semibold">
-                        {(design.fileSize / (1024 * 1024)).toFixed(2)} MB / 25 MB
+                        {((design.fileSize || 0) / (1024 * 1024)).toFixed(2)} MB / 25 MB
                       </span>
 
                       {design.eventName && (
@@ -1542,68 +1679,54 @@ export default function DesignPortalPage() {
                       )}
                     </div>
 
-                    {/* Proofreading Status Box */}
+                    {/* Current Step Box */}
                     <div className="pt-2 border-t border-theme-border/30">
-                      {design.proofreadRequested ? (
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="space-y-0.5">
-                            <span className="text-[10px] font-bold uppercase tracking-wider text-theme-text-secondary block">
-                              Proofreading Status
-                            </span>
-
-                            {design.review?.status === 'Proofread Approved' ? (
-                              <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-600 dark:text-emerald-400">
-                                <CheckCircle2 className="h-3.5 w-3.5" />
-                                Approved
-                              </span>
-                            ) : design.review?.status === 'Changes Requested' ? (
-                              <span className="inline-flex items-center gap-1 text-xs font-bold text-rose-600 dark:text-rose-400">
-                                <AlertCircle className="h-3.5 w-3.5" />
-                                Changes Requested
-                              </span>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="space-y-1">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-theme-text-secondary block">
+                            Current Step
+                          </span>
+                          <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${currentStep.badgeClass}`}>
+                            {currentStep.key === 'completed' ? (
+                              <CheckCircle2 className="h-3 w-3" />
+                            ) : currentStep.key === 'changes_requested' ? (
+                              <AlertCircle className="h-3 w-3" />
                             ) : (
-                              <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-600 dark:text-amber-400">
-                                <Clock className="h-3.5 w-3.5" />
-                                Pending Proofread
-                              </span>
+                              <Clock className="h-3 w-3" />
                             )}
-                          </div>
-
-                          <div className="text-right">
-                            <span className="text-[10px] font-semibold text-theme-text-secondary block">Assigned Proofreader</span>
-                            <span className="text-xs font-bold text-theme-text-primary truncate max-w-[120px] block">
-                              {design.assignedProofreaderName || 'Unassigned'}
+                            {currentStep.label}
+                          </span>
+                          {design.styleStatus === 'Style Approved' || design.styleStatus === 'Style Rejected' ? (
+                            <span className="block text-[10px] text-muted-foreground">
+                              Style: {design.styleStatus} (optional)
                             </span>
-                          </div>
+                          ) : null}
                         </div>
-                      ) : (
-                        <span className="text-xs text-theme-text-secondary italic flex items-center gap-1">
-                          <FileCheck className="h-3 w-3" /> No Proofreading Requested
-                        </span>
-                      )}
+
+                        <div className="text-right">
+                          <span className="text-[10px] font-semibold text-theme-text-secondary block">Proofreaders</span>
+                          <span className="text-xs font-bold text-theme-text-primary truncate max-w-[120px] block" title={design.assignedProofreaderName || 'Unassigned'}>
+                            {design.assignedProofreaderName || 'Unassigned'}
+                          </span>
+                        </div>
+                      </div>
                     </div>
                   </div>
                 </div>
 
-                {/* Footer Buttons */}
+                {/* Footer Buttons — one main action for what's next */}
                 <div className="p-4 pt-0 flex items-center justify-between gap-2 border-t border-theme-border/20 mt-2">
-                  <div className="text-[11px] text-theme-text-secondary">
-                    By <span className="font-bold text-theme-text-primary">{design.designerName}</span>
+                  <div className="text-[11px] text-theme-text-secondary truncate">
+                    By <span className="font-bold text-theme-text-primary">{design.designerName || 'Member'}</span>
                   </div>
 
-                  <div className="flex items-center gap-1.5">
-                    {isAssignedToMe && design.review?.status === 'Pending Proofread' && (
-                      <span className="px-2 py-0.5 rounded text-[10px] font-black bg-amber-500 text-slate-950 animate-pulse">
-                        Action Required
-                      </span>
-                    )}
-
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
-                      onClick={() => openInspector(design)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-accent text-white hover:bg-primary-light text-xs font-bold transition-all shadow-sm cursor-pointer"
+                      onClick={() => openInspector(design, currentStep.tab)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-accent text-white hover:bg-primary-light text-xs font-bold transition-all shadow-sm cursor-pointer whitespace-nowrap"
                     >
                       <Eye className="h-3.5 w-3.5" />
-                      Inspect & Review
+                      {currentStep.nextActionLabel}
                     </button>
 
                     {user && (
@@ -1842,7 +1965,7 @@ export default function DesignPortalPage() {
                         Select Design Proofreaders <span className="text-rose-500">*</span>
                       </h4>
                       <p className="text-[10px] text-muted-foreground">
-                        Only Faculty members can be selected. Centre Head & Advisor are selected by default; Head of Design receives notification only if selected.
+                        Centre Head & Advisor are ticked by default — you can untick either one (keep at least one). One approval is enough.
                       </p>
                     </div>
                   </div>
@@ -1851,11 +1974,8 @@ export default function DesignPortalPage() {
                     <button
                       type="button"
                       onClick={() => {
-                        const defaults = eligibleFaculty.filter(f => {
-                          const r = (f.role || '').toLowerCase();
-                          return r.includes('centre head') || r.includes('center head') || r.includes('advisor') || f.tier === 2;
-                        });
-                        setSelectedProofreaderIds(defaults.length > 0 ? defaults.map(f => f.id) : eligibleFaculty.map(f => f.id));
+                        const defaults = getDefaultProofreaders(eligibleFaculty);
+                        setSelectedProofreaderIds(defaults.map(f => f.id));
                       }}
                       className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-accent/10 hover:bg-accent/20 text-accent border border-accent/25 transition-all cursor-pointer"
                       title="Reset selection to default reviewers (Centre Head & Advisor)"
@@ -2154,10 +2274,10 @@ export default function DesignPortalPage() {
               <div className="flex items-center gap-3 shrink-0">
                 <div className="text-right hidden sm:block">
                   <span className="text-[11px] font-mono bg-muted px-2 py-0.5 rounded border border-border inline-block">
-                    {(selectedDesign.fileSize / (1024 * 1024)).toFixed(2)} MB / 25 MB
+                    {((selectedDesign.fileSize || 0) / (1024 * 1024)).toFixed(2)} MB / 25 MB
                   </span>
                   <span className="text-[10px] text-muted-foreground block">
-                    Exp: {selectedDesign.expiresAt.split('T')[0]}
+                    Exp: {formatSafeDate(selectedDesign.expiresAt)}
                   </span>
                 </div>
                 <button
@@ -2175,21 +2295,29 @@ export default function DesignPortalPage() {
               </div>
             </div>
 
+            {workflowError && (
+              <div className="flex items-center gap-2 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-500 text-xs font-medium">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{workflowError}</span>
+              </div>
+            )}
+
             {/* Inspector Tab Bar — splits the review into focused screens instead of one long scroll */}
             <div className="shrink-0 flex items-center gap-1.5 overflow-x-auto -mx-1 px-1 pb-1 border-b border-border">
               {([
                 { id: 'overview', label: 'Overview', icon: FileText },
                 { id: 'proofreading', label: 'Proofreading', icon: UserCheck },
-                { id: 'style', label: 'Style Approval', icon: Sparkles },
-                ...(selectedDesign.styleStatus === 'Style Approved' || selectedDesign.workflowStage
-                  ? [{ id: 'workflow' as InspectorTab, label: 'Social Workflow', icon: Send }]
+                { id: 'style', label: 'Style Approval (Optional)', icon: Sparkles },
+                ...(isSocialMediaDesign(selectedDesign, tasks) && isDesignProofreadApproved(selectedDesign)
+                  ? [{ id: 'workflow' as InspectorTab, label: 'Caption & Posting', icon: Send }]
                   : []),
               ] as { id: InspectorTab; label: string; icon: typeof FileText }[]).map(tab => {
                 const Icon = tab.icon;
                 const isActive = inspectorTab === tab.id;
+                const effectiveStage = getEffectiveWorkflowStage(selectedDesign, tasks);
                 const needsAttention =
-                  (tab.id === 'proofreading' && (!selectedDesign.review || selectedDesign.review.status === 'Pending Proofread')) ||
-                  (tab.id === 'style' && (!selectedDesign.styleStatus || selectedDesign.styleStatus === 'Pending'));
+                  (tab.id === 'proofreading' && selectedDesign.proofreadRequested && (!selectedDesign.review || selectedDesign.review.status === 'Pending Proofread')) ||
+                  (tab.id === 'workflow' && isSocialMediaDesign(selectedDesign, tasks) && effectiveStage !== 'completed');
                 return (
                   <button
                     key={tab.id}
@@ -2215,27 +2343,27 @@ export default function DesignPortalPage() {
             <>
             {/* Asset Preview Frame */}
             <div className="bg-muted/40 border border-border rounded-xl p-4 text-center space-y-3">
-              {(selectedDesign.fileUrl || selectedDesign.fileData) && selectedDesign.fileType.startsWith('image/') ? (
+              {(selectedDesign.fileUrl || selectedDesign.fileData) && (selectedDesign.fileType || '').startsWith('image/') ? (
                 <div className="max-h-72 overflow-hidden rounded-lg border border-border mx-auto flex items-center justify-center">
                   <img
                     src={selectedDesign.fileUrl || selectedDesign.fileData}
-                    alt={selectedDesign.title}
+                    alt={selectedDesign.title || 'Design asset'}
                     className="max-h-72 object-contain"
                   />
                 </div>
-              ) : selectedDesign.isExpired ? (
+              ) : isDesignExpiredSafe(selectedDesign) && !(selectedDesign.fileUrl || selectedDesign.fileData) ? (
                 <div className="py-8 space-y-2 text-rose-400">
                   <ShieldAlert className="h-10 w-10 mx-auto" />
                   <p className="font-bold text-sm">File Payload Purged under 30-Day Retention Policy</p>
                   <p className="text-xs text-muted-foreground">
-                    This file exceeded the 30-day storage period. Metadata is preserved for audit trail.
+                    This file exceeded the 30-day storage period. Design history and approvals are preserved cleanly without requiring a file.
                   </p>
                 </div>
               ) : (
                 <div className="py-8 space-y-2 text-muted-foreground">
                   <FileText className="h-12 w-12 mx-auto text-accent" />
-                  <p className="font-medium text-sm text-foreground">{selectedDesign.fileName}</p>
-                  <p className="text-xs">{selectedDesign.fileType}</p>
+                  <p className="font-medium text-sm text-foreground">{selectedDesign.fileName || 'No file attached'}</p>
+                  <p className="text-xs">{selectedDesign.fileType || 'Design metadata only'}</p>
                 </div>
               )}
 
@@ -2325,35 +2453,42 @@ export default function DesignPortalPage() {
             )}
 
             {/* Task & Performance Rating Integration Status Card */}
-            {selectedDesign.linkedTaskId && (
-              <div className="bg-accent/10 border border-accent/20 p-3.5 rounded-xl space-y-1 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-foreground flex items-center gap-1.5">
-                    <CheckSquare className="h-4 w-4 text-accent" />
-                    Task & Rating Workflow Integration
-                  </span>
-                  {(() => {
-                    const linkedTask = tasks.find(t => t.id === selectedDesign.linkedTaskId);
-                    if (linkedTask?.ratingScore) {
-                      return (
-                        <span className="flex items-center gap-1 font-bold text-amber-500 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded-full text-[10px]">
-                          <Star className="h-3 w-3 fill-amber-500" /> Rated {linkedTask.ratingScore.toFixed(1)}/5.0
-                        </span>
-                      );
-                    }
-                    return (
-                      <span className="font-bold text-emerald-500 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-full text-[10px]">
-                        Task Registered — Ready for Rating
+            {selectedDesign.linkedTaskId && (() => {
+              const linkedTask = tasks.find(t => t.id === selectedDesign.linkedTaskId);
+              return (
+                <div className="bg-accent/10 border border-accent/20 p-3.5 rounded-xl space-y-1 text-xs">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="font-bold text-foreground flex items-center gap-1.5">
+                      <CheckSquare className="h-4 w-4 text-accent" />
+                      Task & Rating Workflow Integration
+                    </span>
+                    {!linkedTask ? (
+                      <span className="font-semibold text-muted-foreground bg-muted/60 border border-border px-2 py-0.5 rounded-full text-[10px]">
+                        Linked task archived / removed
                       </span>
-                    );
-                  })()}
+                    ) : linkedTask.ratingScore ? (
+                      <span className="flex items-center gap-1 font-bold text-amber-500 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded-full text-[10px]">
+                        <Star className="h-3 w-3 fill-amber-500" /> Rated {linkedTask.ratingScore.toFixed(1)}/5.0
+                      </span>
+                    ) : (
+                      <span className="font-bold text-emerald-500 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-full text-[10px]">
+                        {linkedTask.status || 'Task Registered'}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-muted-foreground text-[11px]">
+                    {linkedTask ? (
+                      <>
+                        Linked to task <strong className="text-foreground">{linkedTask.title}</strong> assigned to <strong className="text-foreground">{selectedDesign.designerName}</strong>
+                        {selectedDesign.eventName ? ` for event "${selectedDesign.eventName}"` : ' (Standalone Deliverable)'}. Evaluators can score performance under the <strong>Ratings</strong> tab.
+                      </>
+                    ) : (
+                      'The original linked task no longer exists in the active task list. This design history and its approvals are safely preserved.'
+                    )}
+                  </p>
                 </div>
-                <p className="text-muted-foreground text-[11px]">
-                  This finalized design deliverable is active as a task assigned to <strong className="text-foreground">{selectedDesign.designerName}</strong>
-                  {selectedDesign.eventName ? ` for event "${selectedDesign.eventName}"` : ' (Standalone Deliverable)'}. Evaluators can score performance under the <strong>Ratings</strong> tab.
-                </p>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Description & Event */}
             {selectedDesign.description && (
@@ -2383,47 +2518,48 @@ export default function DesignPortalPage() {
             </>
             )}
 
-            {/* Automated 3-Stage Social Media Workflow Tracker Card */}
-            {inspectorTab === 'workflow' && (selectedDesign.styleStatus === 'Style Approved' || selectedDesign.workflowStage) && (
+            {/* Automated 3-Stage Social Media Workflow Tracker Card — ONLY for Social Media designs */}
+            {inspectorTab === 'workflow' && isSocialMediaDesign(selectedDesign, tasks) && isDesignProofreadApproved(selectedDesign) && (() => {
+              const effectiveStage = getEffectiveWorkflowStage(selectedDesign, tasks) || 'caption_required';
+              const normalizedCaptionStatus = normalizeCaptionStatus(selectedDesign.captionStatus);
+              return (
               <div className="bg-slate-900/60 dark:bg-slate-900/80 bg-slate-50 border border-accent/30 p-5 rounded-2xl space-y-4 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-foreground flex items-center gap-2 text-sm">
                     <Send className="h-4.5 w-4.5 text-accent" />
-                    Automated 3-Stage Social Media Workflow
+                    Social Media Caption & Posting Workflow
                   </span>
                   <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full ${
-                    selectedDesign.workflowStage === 'completed'
+                    effectiveStage === 'completed'
                       ? 'bg-emerald-500/15 text-emerald-500 border border-emerald-500/20'
                       : 'bg-accent/15 text-accent border border-accent/20'
                   }`}>
-                    {selectedDesign.workflowStage === 'completed' ? '✨ Workflow Completed' : `Stage: ${selectedDesign.workflowStage || 'caption_required'}`}
+                    {effectiveStage === 'completed' ? 'Completed' : effectiveStage === 'posting_required' ? 'Step: Posting' : 'Step: Caption'}
                   </span>
                 </div>
 
                 {/* Stepper Progress Bar */}
                 <div className="grid grid-cols-3 gap-2 text-center text-[11px] pt-1">
                   <div className={`p-2 rounded-xl border font-semibold ${
-                    selectedDesign.workflowStage === 'caption_required' || !selectedDesign.workflowStage
+                    effectiveStage === 'caption_required'
                       ? 'bg-accent text-white border-accent'
-                      : selectedDesign.workflowStage === 'caption_approval' || selectedDesign.workflowStage === 'posting_required' || selectedDesign.workflowStage === 'completed'
-                      ? 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
-                      : 'bg-muted/40 text-muted-foreground border-border'
+                      : 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
                   }`}>
                     1. Draft Captions
                   </div>
                   <div className={`p-2 rounded-xl border font-semibold ${
-                    selectedDesign.workflowStage === 'caption_approval'
+                    effectiveStage === 'caption_approval'
                       ? 'bg-accent text-white border-accent'
-                      : selectedDesign.workflowStage === 'posting_required' || selectedDesign.workflowStage === 'completed'
+                      : effectiveStage === 'posting_required' || effectiveStage === 'completed'
                       ? 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
                       : 'bg-muted/40 text-muted-foreground border-border'
                   }`}>
-                    2. Proofreader Approval
+                    2. Caption Approval
                   </div>
                   <div className={`p-2 rounded-xl border font-semibold ${
-                    selectedDesign.workflowStage === 'posting_required'
+                    effectiveStage === 'posting_required'
                       ? 'bg-accent text-white border-accent'
-                      : selectedDesign.workflowStage === 'completed'
+                      : effectiveStage === 'completed'
                       ? 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
                       : 'bg-muted/40 text-muted-foreground border-border'
                   }`}>
@@ -2431,16 +2567,19 @@ export default function DesignPortalPage() {
                   </div>
                 </div>
 
-                {/* Stage 1: Designer Drafts Captions */}
-                {(!selectedDesign.workflowStage || selectedDesign.workflowStage === 'caption_required') && (
+                {/* Stage 1: Draft Captions */}
+                {effectiveStage === 'caption_required' && (
                   <form onSubmit={handleSubmitCaptions} className="space-y-3 bg-background/50 p-4 rounded-xl border border-border">
                     <p className="font-semibold text-foreground flex items-center gap-1.5">
                       <Edit2 className="h-3.5 w-3.5 text-accent" />
-                      Stage 1: Submit Instagram & LinkedIn Captions (Designer Task)
+                      Step 1: Submit Instagram & LinkedIn Captions
                     </p>
+                    {normalizedCaptionStatus === 'pending_submission' && (
+                      <p className="text-[11px] text-muted-foreground">Status: Pending submission</p>
+                    )}
                     {selectedDesign.captionReviewComments && (
                       <div className="p-2.5 bg-rose-500/10 border border-rose-500/20 text-rose-500 rounded-lg text-[11px]">
-                        <strong>Proofreader Revision Notes:</strong> {selectedDesign.captionReviewComments}
+                        <strong>Revision Notes:</strong> {selectedDesign.captionReviewComments}
                       </div>
                     )}
                     <div className="space-y-1">
@@ -2466,20 +2605,21 @@ export default function DesignPortalPage() {
                     </div>
                     <button
                       type="submit"
-                      className="w-full py-2.5 rounded-xl bg-accent text-white font-semibold text-xs flex items-center justify-center gap-1.5 hover:bg-primary-light transition-all shadow-md shadow-accent/20 cursor-pointer"
+                      disabled={isSavingWorkflow}
+                      className="w-full py-2.5 rounded-xl bg-accent text-white font-semibold text-xs flex items-center justify-center gap-1.5 hover:bg-primary-light transition-all shadow-md shadow-accent/20 cursor-pointer disabled:opacity-50"
                     >
                       <Send className="h-3.5 w-3.5" />
-                      Submit Captions for Proofreader Approval
+                      {isSavingWorkflow ? 'Saving...' : 'Submit Captions for Approval'}
                     </button>
                   </form>
                 )}
 
-                {/* Stage 2: Original Proofreader Approves Captions */}
-                {selectedDesign.workflowStage === 'caption_approval' && (
+                {/* Stage 2: Caption Approval */}
+                {effectiveStage === 'caption_approval' && (
                   <div className="space-y-3 bg-background/50 p-4 rounded-xl border border-border">
                     <p className="font-semibold text-foreground flex items-center gap-1.5">
                       <UserCheck className="h-3.5 w-3.5 text-accent" />
-                      Stage 2: Review Draft Captions ({selectedDesign.assignedProofreaderName || 'Proofreader'}&apos;s Task)
+                      Step 2: Review Draft Captions
                     </p>
                     <div className="space-y-2 text-[11px] bg-muted/30 p-3 rounded-lg border border-border">
                       <div>
@@ -2494,7 +2634,7 @@ export default function DesignPortalPage() {
                       )}
                     </div>
 
-                    {(selectedDesign.assignedProofreaderEmail === user?.email || canReviewDesignProofread(user) || canViewAllDesigns(user)) ? (
+                    {(selectedDesign.assignedProofreaderEmail === user?.email || canReviewDesignProofread(user, selectedDesign) || canViewAllDesigns(user) || isSocialMediaTeamMember(user) || isSocialMediaHeadOrSrHead(user)) ? (
                       <form onSubmit={handleReviewCaptions} className="space-y-3 pt-1">
                         <div className="flex items-center gap-4">
                           <label className="flex items-center gap-2 cursor-pointer font-medium">
@@ -2534,28 +2674,27 @@ export default function DesignPortalPage() {
                         </div>
                         <button
                           type="submit"
-                          className="w-full py-2.5 rounded-xl bg-accent text-white font-semibold text-xs flex items-center justify-center gap-1.5 hover:bg-primary-light transition-all shadow-md shadow-accent/20 cursor-pointer"
+                          disabled={isSavingWorkflow}
+                          className="w-full py-2.5 rounded-xl bg-accent text-white font-semibold text-xs flex items-center justify-center gap-1.5 hover:bg-primary-light transition-all shadow-md shadow-accent/20 cursor-pointer disabled:opacity-50"
                         >
                           <Sparkles className="h-3.5 w-3.5" />
-                          Submit Caption Review Decision
+                          {isSavingWorkflow ? 'Saving...' : 'Submit Caption Review Decision'}
                         </button>
                       </form>
                     ) : (
                       <p className="text-[11px] text-muted-foreground italic">
-                        Draft captions submitted. Pending evaluation by {selectedDesign.assignedProofreaderName || 'the assigned proofreader'}.
+                        Draft captions submitted. Pending review by the Social Media Head or assigned proofreader.
                       </p>
                     )}
                   </div>
                 )}
 
-                {/* Stage 3: Two independent posting tasks — Instagram and LinkedIn each
-                    get their own card and are marked done separately, since posting to
-                    one platform doesn't mean the other is done. */}
-                {(selectedDesign.workflowStage === 'posting_required' || selectedDesign.workflowStage === 'completed') && (
+                {/* Stage 3: Two independent posting tasks */}
+                {(effectiveStage === 'posting_required' || effectiveStage === 'completed') && (
                   <div className="space-y-3">
                     <p className="font-semibold text-foreground flex items-center gap-1.5">
                       <Send className="h-3.5 w-3.5 text-accent" />
-                      Stage 3: Social Media Posting Tasks (Designer Task — two separate tasks)
+                      Step 3: Social Media Posting Tasks
                     </p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div className={`space-y-2.5 p-4 rounded-xl border ${
@@ -2567,17 +2706,18 @@ export default function DesignPortalPage() {
                           Instagram
                           {selectedDesign.postingInstagramDone && <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />}
                         </span>
-                        <p className="text-[11px] text-muted-foreground whitespace-pre-wrap">{selectedDesign.approvedInstagramCaption}</p>
+                        <p className="text-[11px] text-muted-foreground whitespace-pre-wrap">{selectedDesign.approvedInstagramCaption || selectedDesign.draftInstagramCaption || '—'}</p>
                         {selectedDesign.postingInstagramDone ? (
                           <p className="text-[11px] font-semibold text-emerald-500">Posted &amp; marked complete</p>
                         ) : (
                           <button
                             type="button"
+                            disabled={isSavingWorkflow}
                             onClick={() => handleCompletePosting('instagram')}
-                            className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] flex items-center justify-center gap-1.5 transition-all shadow-md cursor-pointer"
+                            className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] flex items-center justify-center gap-1.5 transition-all shadow-md cursor-pointer disabled:opacity-50"
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" />
-                            Task Done: Mark Posted on Instagram
+                            Mark Posted on Instagram
                           </button>
                         )}
                       </div>
@@ -2590,17 +2730,18 @@ export default function DesignPortalPage() {
                           LinkedIn
                           {selectedDesign.postingLinkedinDone && <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />}
                         </span>
-                        <p className="text-[11px] text-muted-foreground whitespace-pre-wrap">{selectedDesign.approvedLinkedinCaption || selectedDesign.approvedInstagramCaption}</p>
+                        <p className="text-[11px] text-muted-foreground whitespace-pre-wrap">{selectedDesign.approvedLinkedinCaption || selectedDesign.approvedInstagramCaption || selectedDesign.draftLinkedinCaption || '—'}</p>
                         {selectedDesign.postingLinkedinDone ? (
                           <p className="text-[11px] font-semibold text-emerald-500">Posted &amp; marked complete</p>
                         ) : (
                           <button
                             type="button"
+                            disabled={isSavingWorkflow}
                             onClick={() => handleCompletePosting('linkedin')}
-                            className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] flex items-center justify-center gap-1.5 transition-all shadow-md cursor-pointer"
+                            className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] flex items-center justify-center gap-1.5 transition-all shadow-md cursor-pointer disabled:opacity-50"
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" />
-                            Task Done: Mark Posted on LinkedIn
+                            Mark Posted on LinkedIn
                           </button>
                         )}
                       </div>
@@ -2609,19 +2750,20 @@ export default function DesignPortalPage() {
                 )}
 
                 {/* Stage Completed */}
-                {selectedDesign.workflowStage === 'completed' && (
+                {effectiveStage === 'completed' && (
                   <div className="bg-emerald-500/10 border border-emerald-500/20 p-4 rounded-xl space-y-2 text-xs">
                     <div className="flex items-center gap-2 text-emerald-500 font-bold">
                       <CheckCircle2 className="h-4 w-4" />
                       Social Media Workflow Completed
                     </div>
                     <p className="text-muted-foreground text-[11px]">
-                      The design and approved captions have been successfully verified and posted on both Instagram and LinkedIn.
+                      The design and approved captions have been posted on both Instagram and LinkedIn.
                     </p>
                   </div>
                 )}
               </div>
-            )}
+              );
+            })()}
 
             {/* Proofreading Action Form (for Assigned Proofreader / Admins) */}
             {inspectorTab === 'proofreading' && (
@@ -2718,26 +2860,30 @@ export default function DesignPortalPage() {
             </div>
             )}
 
-            {/* Design Head Style Evaluation Section */}
+            {/* Design Head Style Evaluation Section (Optional) */}
             {inspectorTab === 'style' && (
             <div className="pt-1 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <h3 className="text-sm font-bold flex items-center gap-2 text-foreground">
                   <Sparkles className="h-4 w-4 text-accent" />
-                  Design Style & Aesthetics Approval (Design Head)
+                  Style Approval
+                  <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-muted text-muted-foreground border border-border">
+                    Optional
+                  </span>
                 </h3>
-                {selectedDesign.styleStatus && (
+                {selectedDesign.styleStatus && selectedDesign.styleStatus !== 'Pending' && (
                   <span className={`text-xs px-2.5 py-0.5 rounded-full font-bold ${
                     selectedDesign.styleStatus === 'Style Approved'
                       ? 'bg-emerald-500/15 text-emerald-500 border border-emerald-500/20'
-                      : selectedDesign.styleStatus === 'Style Rejected'
-                      ? 'bg-rose-500/15 text-rose-500 border border-rose-500/20'
-                      : 'bg-amber-500/15 text-amber-500 border border-amber-500/20'
+                      : 'bg-rose-500/15 text-rose-500 border border-rose-500/20'
                   }`}>
                     {selectedDesign.styleStatus}
                   </span>
                 )}
               </div>
+              <p className="text-[11px] text-muted-foreground">
+                Optional aesthetics feedback from the Design Head. This does not block proofreading, caption/posting steps, or completion.
+              </p>
 
               {selectedDesign.styleFeedback && (
                 <div className="bg-muted/30 p-3 rounded-lg border border-border space-y-1 text-xs">

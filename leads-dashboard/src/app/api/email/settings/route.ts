@@ -46,7 +46,7 @@ export async function POST(request: Request) {
     }
     if ('pacingMs' in newSettings) {
       const n = Number(newSettings.pacingMs);
-      newSettings.pacingMs = Number.isFinite(n) ? Math.min(30000, Math.max(0, Math.round(n))) : 0;
+      newSettings.pacingMs = Number.isFinite(n) ? Math.min(60000, Math.max(2000, Math.round(n))) : 2000;
     }
     const updated = await updateEmailSettings(newSettings, actorName || 'Super User');
     return NextResponse.json(updated);

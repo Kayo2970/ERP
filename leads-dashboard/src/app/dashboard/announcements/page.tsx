@@ -159,7 +159,37 @@ export default function AnnouncementsPage() {
     setEditingAnnouncement(ann);
     setTitle(ann.title);
     setContent(ann.content);
-    setTargetCategory('All Members');
+
+    const scopeStr = (ann.scope || 'All Members').trim();
+    const savedRecipientIds = (ann as any).recipientIds;
+    if (Array.isArray(savedRecipientIds) && savedRecipientIds.length > 0) {
+      setTargetCategory('Specific Members');
+      setSelectedMemberIds(savedRecipientIds);
+    } else if (scopeStr.includes('Specific Member')) {
+      setTargetCategory('Specific Members');
+      setSelectedMemberIds([]);
+    } else if (scopeStr.includes('→')) {
+      const [evPart = '', commPart = ''] = scopeStr.split('→').map(s => s.trim());
+      const evMatch = events.find(ev => ev.title.toLowerCase() === evPart.toLowerCase())
+        || events.find(ev => ev.title.toLowerCase().includes(evPart.toLowerCase()));
+      const commMatch = evMatch?.committees?.find(c => c.name.toLowerCase() === commPart.toLowerCase())
+        || evMatch?.committees?.find(c => c.name.toLowerCase().includes(commPart.toLowerCase()));
+      setTargetCategory('Event Committee');
+      if (evMatch) setSelectedEventId(evMatch.id);
+      if (commMatch) setSelectedCommitteeId(commMatch.id);
+    } else if (scopeStr === 'Faculty' || scopeStr === 'Faculty Members') {
+      setTargetCategory('Faculty');
+    } else if (scopeStr === 'Advisory Board') {
+      setTargetCategory('Advisory Board');
+    } else if (scopeStr === 'Core Committee') {
+      setTargetCategory('Core Committee');
+    } else if (scopeStr === 'Training Associate' || scopeStr === 'Training Associates') {
+      setTargetCategory('Training Associate');
+    } else if (scopeStr === 'Executive Leadership' || scopeStr === 'Executive Council') {
+      setTargetCategory('Executive Council');
+    } else {
+      setTargetCategory('All Members');
+    }
   };
 
   // Drives the bottom-right floating progress bar while an announcement
@@ -212,12 +242,17 @@ export default function AnnouncementsPage() {
     if (updated) {
       setAnnouncements(getAnnouncements());
 
-      // Resolve recipient list from announcement scope
+      // Resolve recipient list from announcement scope (excluding terminated members)
+      const activeList = allMembers.filter(m => m.status !== 'Terminated' && !m.terminatedAt);
       let recipients: Member[] = [];
       const scopeStr = updated.scope || 'All Members';
+      const savedIds = (updated as any).recipientIds;
 
-      if (scopeStr.includes('Specific Member')) {
-        recipients = allMembers;
+      if (Array.isArray(savedIds) && savedIds.length > 0) {
+        const idSet = new Set(savedIds);
+        recipients = activeList.filter(m => idSet.has(m.id));
+      } else if (scopeStr.includes('Specific Member')) {
+        recipients = [];
       } else if (scopeStr.includes('→')) {
         const parts = scopeStr.split('→').map(s => s.trim());
         const eventMatch = events.find(e => e.title.toLowerCase().includes(parts[0].toLowerCase()));
@@ -225,20 +260,20 @@ export default function AnnouncementsPage() {
         if (commMatch) {
           const idSet = new Set(commMatch.memberIds || []);
           if (commMatch.leadMemberId) idSet.add(commMatch.leadMemberId);
-          recipients = allMembers.filter(m => idSet.has(m.id));
+          recipients = activeList.filter(m => idSet.has(m.id));
         }
       } else if (scopeStr === 'Advisory Board') {
-        recipients = allMembers.filter(m => m.tier === 4);
+        recipients = activeList.filter(m => m.division === 'Advisory Board' || m.tier === 4);
       } else if (scopeStr === 'Core Committee') {
-        recipients = allMembers.filter(m => m.tier === 5);
+        recipients = activeList.filter(m => m.division === 'Core Committee' || m.tier === 5);
       } else if (scopeStr === 'Training Associates' || scopeStr === 'Training Associate') {
-        recipients = allMembers.filter(m => m.tier === 6);
+        recipients = activeList.filter(m => m.division === 'Training Associate' || m.tier === 6);
       } else if (scopeStr === 'Faculty Members' || scopeStr === 'Faculty') {
-        recipients = allMembers.filter(m => m.division === 'Faculty');
+        recipients = activeList.filter(m => m.division === 'Faculty');
       } else if (scopeStr === 'Executive Leadership' || scopeStr === 'Executive Council') {
-        recipients = allMembers.filter(m => m.tier <= 2 || m.role.toLowerCase().includes('president') || m.role.toLowerCase().includes('secretary'));
+        recipients = activeList.filter(m => m.tier <= 2 || m.role.toLowerCase().includes('president') || m.role.toLowerCase().includes('secretary'));
       } else {
-        recipients = allMembers;
+        recipients = activeList;
       }
 
       // Immediately start background dispatch & show bottom-right progress bar
@@ -257,11 +292,12 @@ export default function AnnouncementsPage() {
 
   // Helper to compute target recipient list and display scope string
   const computeTargetRecipients = () => {
+    const activeMembers = allMembers.filter(m => m.status !== 'Terminated' && !m.terminatedAt);
     let recipients: Member[] = [];
     let scopeLabel = targetCategory;
 
     if (targetCategory === 'All Members') {
-      recipients = allMembers;
+      recipients = activeMembers;
       // Must stay the literal string 'All Members' — resolveAnnouncementRecipients
       // (announcement-scope.ts, the single source of truth the server uses to
       // resolve who actually gets emailed) and getAnnouncementScopeMatch only
@@ -271,19 +307,19 @@ export default function AnnouncementsPage() {
       // never sent a single email.
       scopeLabel = 'All Members';
     } else if (targetCategory === 'Advisory Board') {
-      recipients = allMembers.filter(m => m.tier === 4);
+      recipients = activeMembers.filter(m => m.division === 'Advisory Board' || m.tier === 4);
       scopeLabel = 'Advisory Board';
     } else if (targetCategory === 'Core Committee') {
-      recipients = allMembers.filter(m => m.tier === 5);
+      recipients = activeMembers.filter(m => m.division === 'Core Committee' || m.tier === 5);
       scopeLabel = 'Core Committee';
     } else if (targetCategory === 'Training Associate') {
-      recipients = allMembers.filter(m => m.tier === 6);
+      recipients = activeMembers.filter(m => m.division === 'Training Associate' || m.tier === 6);
       scopeLabel = 'Training Associates';
     } else if (targetCategory === 'Faculty') {
-      recipients = allMembers.filter(m => m.division === 'Faculty');
+      recipients = activeMembers.filter(m => m.division === 'Faculty');
       scopeLabel = 'Faculty Members';
     } else if (targetCategory === 'Executive Council') {
-      recipients = allMembers.filter(m => m.tier <= 2 || m.role.toLowerCase().includes('president') || m.role.toLowerCase().includes('secretary'));
+      recipients = activeMembers.filter(m => m.tier <= 2 || m.role.toLowerCase().includes('president') || m.role.toLowerCase().includes('secretary'));
       scopeLabel = 'Executive Leadership';
     } else if (targetCategory === 'Event Committee') {
       const selectedEvent = events.find(e => e.id === selectedEventId);
@@ -291,15 +327,15 @@ export default function AnnouncementsPage() {
       if (selectedEvent && selectedComm) {
         const idSet = new Set(selectedComm.memberIds || []);
         if (selectedComm.leadMemberId) idSet.add(selectedComm.leadMemberId);
-        recipients = allMembers.filter(m => idSet.has(m.id));
+        recipients = activeMembers.filter(m => idSet.has(m.id));
         scopeLabel = `${selectedEvent.title} → ${selectedComm.name}`;
       } else if (selectedEvent) {
         scopeLabel = `Event: ${selectedEvent.title}`;
-        recipients = allMembers;
+        recipients = activeMembers;
       }
     } else if (targetCategory === 'Specific Members') {
       const idSet = new Set(selectedMemberIds);
-      recipients = allMembers.filter(m => idSet.has(m.id));
+      recipients = activeMembers.filter(m => idSet.has(m.id));
       scopeLabel = `${recipients.length} Specific Member(s)`;
     }
 
@@ -312,12 +348,14 @@ export default function AnnouncementsPage() {
 
     const { recipients, scopeLabel } = computeTargetRecipients();
 
+    const activeMembers = allMembers.filter(m => m.status !== 'Terminated' && !m.terminatedAt);
     if (editingAnnouncement) {
       updateAnnouncement(editingAnnouncement.id, {
         title,
         content,
         scope: scopeLabel,
-      }, user.name);
+        ...(targetCategory === 'Specific Members' ? { recipientIds: selectedMemberIds } : { recipientIds: undefined }),
+      } as any, user.name);
       triggerSuccess('Announcement updated.');
       setEditingAnnouncement(null);
     } else {
@@ -329,7 +367,8 @@ export default function AnnouncementsPage() {
         scope: scopeLabel,
         authorName: user.name,
         status: isApproved ? 'Approved' : 'Pending Approval',
-      });
+        ...(targetCategory === 'Specific Members' ? { recipientIds: selectedMemberIds } : {}),
+      } as any);
 
       setIsModalOpen(false);
 
@@ -340,7 +379,7 @@ export default function AnnouncementsPage() {
       }
 
       // If created by Centre Head / GG Campus Events Head, start immediate background dispatch
-      triggerEmailDispatchLoop(title, content, recipients);
+      triggerEmailDispatchLoop(title, content, recipients.filter(m => activeMembers.some(a => a.id === m.id)));
       triggerSuccess('✔ Announcement published! Email circulation started.');
     }
 
@@ -357,6 +396,7 @@ export default function AnnouncementsPage() {
 
   const selectedEvent = events.find(e => e.id === selectedEventId);
   const filteredMembers = allMembers.filter(m => {
+    if (m.status === 'Terminated' || m.terminatedAt) return false;
     const q = memberQuery.toLowerCase();
     return !q || m.name.toLowerCase().includes(q) || m.email.toLowerCase().includes(q) || (m.role || '').toLowerCase().includes(q) || (m.department || '').toLowerCase().includes(q);
   });

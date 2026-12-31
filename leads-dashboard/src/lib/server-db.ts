@@ -18,6 +18,7 @@
  */
 import fs from 'fs/promises';
 import path from 'path';
+import crypto from 'crypto';
 import { deleteStoredFile, saveBase64File } from './file-storage';
 import { encryptData, decryptData, isEncryptedPayload } from './encryption';
 import {
@@ -72,6 +73,9 @@ export interface DbSchema {
   emailThemes: any[];
   emailThemeDefaults: any[];
   emailImages: any[];
+  emailQueue: any[];
+  emailAttachments: any[];
+  deletedEventIds: any[];
   guests: any[];
   budgets: any[];
   incomeSources: any[];
@@ -126,6 +130,9 @@ const EMPTY_DB: DbSchema = {
   emailThemes: [],
   emailThemeDefaults: [],
   emailImages: [],
+  emailQueue: [],
+  emailAttachments: [],
+  deletedEventIds: [],
   guests: [],
   budgets: [],
   incomeSources: [],
@@ -185,6 +192,9 @@ const SEED_DB: DbSchema = {
   emailThemes: [],
   emailThemeDefaults: [],
   emailImages: [],
+  emailQueue: [],
+  emailAttachments: [],
+  deletedEventIds: [],
   guests: initialGuests,
   budgets: initialBudgets,
   incomeSources: initialIncomeSources,
@@ -1052,6 +1062,58 @@ async function touchMeta(): Promise<void> {
   } catch (err) {
     console.error('[server-db] Failed to update _meta.json:', err);
   }
+}
+
+/**
+ * Lightweight version fingerprint (ETag) across the given collection files
+ * based strictly on file mtime + size — no file reads or decrypts.
+ */
+export async function getSyncVersion(keys: readonly (keyof DbSchema)[]): Promise<string> {
+  const parts = await Promise.all(
+    keys.map(async (key) => {
+      try {
+        const st = await fs.stat(collectionPath(key));
+        return `${String(key)}:${Math.floor(st.mtimeMs)}:${st.size}`;
+      } catch {
+        return `${String(key)}:0:0`;
+      }
+    })
+  );
+  return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 20);
+}
+
+/**
+ * Moves every budget line linked to an event to the event's new start date
+ * (and YYYY-MM month) without requiring the caller to hold budget rights.
+ * Used when an event's date changes.
+ */
+export async function moveEventBudgetsToDate(
+  eventId: string,
+  newStartDate: string,
+  eventName?: string
+): Promise<number> {
+  if (!eventId || !newStartDate || newStartDate.length < 7) return 0;
+  const newMonth = newStartDate.slice(0, 7);
+  const nameLower = eventName ? eventName.trim().toLowerCase() : '';
+  const today = new Date().toISOString().split('T')[0];
+  let moved = 0;
+
+  await mutateCollection('budgets', (current) =>
+    current.map((b: any) => {
+      const matches =
+        b?.eventId === eventId ||
+        (!b?.eventId && nameLower && b?.type === 'event' && String(b?.eventName || '').trim().toLowerCase() === nameLower);
+      if (!matches) return b;
+      moved++;
+      return {
+        ...b,
+        month: newMonth,
+        eventDate: newStartDate,
+        updatedAt: today,
+      };
+    })
+  );
+  return moved;
 }
 
 /** Read every collection and assemble the full DbSchema shape (used by the /api/data aggregate poll). */

@@ -1,9 +1,9 @@
 import { NextResponse } from 'next/server';
 import { mutateCollection, readCollection } from '@/lib/server-db';
 import { saveBase64File, deleteStoredFile, deleteStoredFilesForRecord, readStoredFile } from '@/lib/file-storage';
-import { cascadeCloseAutoApprovals, deleteLinkedApprovalRequests } from '@/lib/approval-sync';
+import { fanOutAutoApproval, cascadeCloseAutoApprovals, deleteLinkedApprovalRequests } from '@/lib/approval-sync';
 import { requireSession, ForbiddenError } from '@/lib/session';
-import { getAccessLevelSettingsServer, canReviewEventReports, canScoreEventReports, hasCapabilityServer } from '@/lib/permissions-server';
+import { getAccessLevelSettingsServer, canReviewEventReports, canScoreEventReports, hasCapabilityServer, isModuleBlocked, isModuleViewOnly, isModuleOwnOnly } from '@/lib/permissions-server';
 import { isRequesterOverrideApprover } from '@/lib/approval-gate';
 import { apiError } from '@/lib/api-error';
 
@@ -11,9 +11,10 @@ const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
 
 function isEventReportAuthor(existing: any, actor: any): boolean {
   if (!existing || !actor) return false;
+  if (existing.submittedById && actor.id && actor.id === existing.submittedById) return true;
   if (existing.submittedBy && actor.id === existing.submittedBy) return true;
   if (existing.submittedByEmail && actor.email && actor.email.toLowerCase() === existing.submittedByEmail.toLowerCase()) return true;
-  if (existing.submittedBy && actor.name && actor.name === existing.submittedBy) return true;
+  if (existing.submittedBy && actor.name && actor.name.toLowerCase() === String(existing.submittedBy).toLowerCase()) return true;
   return false;
 }
 
@@ -34,12 +35,25 @@ export async function PATCH(
     // by these approval fields; anything else is treated as a resubmit by
     // the report's own author.
     const settings = await getAccessLevelSettingsServer();
-    const isApprovalAction = Object.prototype.hasOwnProperty.call(body, 'centreHeadApproved')
+    if (isModuleBlocked(actor, 'EVENT_REPORTS')) throw new ForbiddenError();
+    const existingReports = await readCollection<any>('eventReports');
+    const existing = existingReports.find((r: any) => r.id === id);
+
+    // Resubmitting a rejected report resets approval flags to false and status back to pending_review —
+    // that is an author resubmission, NOT a reviewer approval decision.
+    const isResubmit = existing?.status === 'rejected'
+      && body.status === 'pending_review'
+      && body.centreHeadApproved !== true
+      && body.eventsHeadGgApproved !== true;
+
+    const isApprovalAction = !isResubmit && (
+      Object.prototype.hasOwnProperty.call(body, 'centreHeadApproved')
       || Object.prototype.hasOwnProperty.call(body, 'eventsHeadGgApproved')
       || body.status === 'approved'
-      || body.status === 'rejected';
+      || body.status === 'rejected'
+    );
     // Scoring alone (no approve/reject fields alongside) can be granted separately via EVENT_REPORTS_SCORE.
-    const isScoreAction = !isApprovalAction
+    const isScoreAction = !isApprovalAction && !isResubmit
       && (Object.prototype.hasOwnProperty.call(body, 'reportScores') || Object.prototype.hasOwnProperty.call(body, 'reportScore'));
     if (isScoreAction) {
       if (!canScoreEventReports(actor, settings)) throw new ForbiddenError();
@@ -47,14 +61,13 @@ export async function PATCH(
       const SCORE_KEYS = new Set(['reportScores', 'reportScore', 'scoredBy', 'scoredAt']);
       if (!canReviewEventReports(actor, settings) && Object.keys(body).some((k) => !SCORE_KEYS.has(k))) throw new ForbiddenError();
     } else if (isApprovalAction) {
-      const existingReports = await readCollection<any>('eventReports');
-      const existing = existingReports.find((r: any) => r.id === id);
       const isOverride = await isRequesterOverrideApprover({ email: existing?.submittedByEmail, name: existing?.submittedBy }, actor);
       if (!canReviewEventReports(actor, settings) && !isOverride) throw new ForbiddenError();
     } else {
-      const existingReports = await readCollection<any>('eventReports');
-      const existing = existingReports.find((r: any) => r.id === id);
-      if (!isEventReportAuthor(existing, actor) && !canReviewEventReports(actor, settings)) {
+      if (isModuleViewOnly(actor, 'EVENT_REPORTS') && !canReviewEventReports(actor, settings)) {
+        throw new ForbiddenError();
+      }
+      if (!isEventReportAuthor(existing, actor) && (!canReviewEventReports(actor, settings) || isModuleOwnOnly(actor, 'EVENT_REPORTS'))) {
         throw new ForbiddenError();
       }
     }
@@ -87,6 +100,22 @@ export async function PATCH(
       const wasRejected = next[idx].status === 'rejected';
       const merged = { ...next[idx], ...body };
 
+      // Explicitly clear prior rejection/approval fields on resubmit (JSON strips undefined values).
+      if (isResubmit) {
+        merged.status = 'pending_review';
+        merged.centreHeadApproved = false;
+        merged.eventsHeadGgApproved = false;
+        delete merged.centreHeadApprovedBy;
+        delete merged.centreHeadApprovedAt;
+        delete merged.eventsHeadGgApprovedBy;
+        delete merged.eventsHeadGgApprovedAt;
+        delete merged.rejectedBy;
+        delete merged.rejectedAt;
+        delete merged.rejectionReason;
+        delete merged.emailSent;
+        delete merged.emailError;
+      }
+
       // Any ONE of the Centre Head, Advisor, or GG Campus Head of Events
       // ticking it off is enough to finalize approval — Advisor's sign-off
       // lands in centreHeadApproved too (isCentreHead already folds Advisor
@@ -106,6 +135,23 @@ export async function PATCH(
 
     if (previousStorageKey) {
       await deleteStoredFile(previousStorageKey);
+    }
+
+    if (isResubmit && mergedRecord) {
+      try {
+        await fanOutAutoApproval({
+          entityType: 'event-report',
+          entityId: mergedRecord.id,
+          entityTitle: mergedRecord.eventTitle,
+          eventId: mergedRecord.eventId,
+          requesterId: mergedRecord.submittedById || mergedRecord.submittedBy || actor.id || '',
+          requesterName: mergedRecord.submittedBy || actor.name || 'A member',
+          requesterEmail: mergedRecord.submittedByEmail || actor.email,
+          message: 'This rejected event report was revised and resubmitted — please review it again.',
+        });
+      } catch (approvalErr) {
+        console.error('[event-reports-api] Resubmission approval fan-out failed:', approvalErr);
+      }
     }
 
     if (justFullyApproved || justRejected) {

@@ -3,8 +3,8 @@ import { mutateCollection } from '@/lib/server-db';
 import { purgeMemberArtifacts } from '@/lib/cascade-delete';
 import { createActivationTokenAndSendEmail } from '@/lib/account-activation';
 import { requireSession, invalidateAllSessionsForMember } from '@/lib/session';
-import { getAccessLevelSettingsServer, canAddMember, canEditDirectory, canTerminateMember, isSuperUser, isCentreHead } from '@/lib/permissions-server';
-import { isKayomarzIdentity, countActiveSuperUsersServer, PRIVILEGED_FIELDS } from '@/lib/member-guard';
+import { getAccessLevelSettingsServer, canAddMember, canAddMemberWithLevel, canEditDirectory, canTerminateMember, isSuperUser, isCentreHead, isAdvisor } from '@/lib/permissions-server';
+import { isKayomarzIdentity, countActiveSuperUsersServer, isTargetSuperUserLevel, isTargetHighPrivilegeRole, isSelfEscalationAttempt, PRIVILEGED_FIELDS } from '@/lib/member-guard';
 import { apiError } from '@/lib/api-error';
 
 /**
@@ -46,6 +46,15 @@ export async function POST(request: Request) {
         }
         if (seenEmails.has(email)) {
           skipped.push({ email: member.email, reason: 'Email already exists.' });
+          continue;
+        }
+        const levelCheck = canAddMemberWithLevel(actor, settings, member.division, member.tier, member.role);
+        if (!levelCheck.allowed) {
+          skipped.push({ email: member.email, reason: levelCheck.reason || 'Not permitted to add member at this level.' });
+          continue;
+        }
+        if (isTargetSuperUserLevel(member.tier, member.role) && !isSuperUser(actor)) {
+          skipped.push({ email: member.email, reason: 'Only a Super User can grant Super User level.' });
           continue;
         }
         seenEmails.add(email);
@@ -119,6 +128,7 @@ export async function PATCH(request: Request) {
     const hasDirectoryEdit = canEditDirectory(actor, settings);
     const canAssignApprover = isCentreHead(actor, settings);
     const canOverrideTier = isSuperUser(actor);
+    const isBuiltInAdmin = isSuperUser(actor) || isCentreHead(actor, settings) || isAdvisor(actor);
     const allUpdates = Array.from(updatesById.values());
     const touchesPrivilegedField = allUpdates.some(u => PRIVILEGED_FIELDS.some(f => f in u));
     if (touchesPrivilegedField && !hasDirectoryEdit) {
@@ -130,11 +140,21 @@ export async function PATCH(request: Request) {
     if (allUpdates.some(u => u.status === 'Terminated') && !canTerminateMember(actor, settings)) {
       return NextResponse.json({ error: "You don't have permission to terminate members." }, { status: 403 });
     }
+    if (!canOverrideTier && allUpdates.some(u => isTargetSuperUserLevel(u.tier, u.role))) {
+      return NextResponse.json({ error: 'Only a Super User can grant Super User level.' }, { status: 403 });
+    }
+    if (!isBuiltInAdmin && allUpdates.some(u => ('tier' in u || 'role' in u) && isTargetHighPrivilegeRole(u.tier, u.role))) {
+      return NextResponse.json({ error: 'Only a Super User, Centre Head, or Advisor can assign Centre Head or Advisor level.' }, { status: 403 });
+    }
 
     const updated = await mutateCollection('members', (current) => {
       const next = current.map((m: any) => {
         const rawUpdates = updatesById.get(m.id);
         if (!rawUpdates) return m;
+        const selfEsc = isSelfEscalationAttempt(actor, m, rawUpdates, isBuiltInAdmin);
+        if (selfEsc.blocked) {
+          throw new Error(selfEsc.reason || 'Cannot change your own title or access level.');
+        }
         const rowUpdates = { ...rawUpdates };
         if ('tier' in rowUpdates && !canOverrideTier && !('division' in rowUpdates)) {
           delete rowUpdates.tier;

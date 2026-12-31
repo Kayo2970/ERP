@@ -31,11 +31,20 @@ export async function POST(request: Request) {
     if (actor.tier === 1) {
       return NextResponse.json({ ...item, skipped: true }, { status: 200 });
     }
+    const actorLabel = actor.name || actor.email || actor.id || 'Unknown User';
+    const stamped = {
+      ...item,
+      id: item?.id || `audit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      user: actorLabel,
+      actorId: actor.id,
+      actorEmail: actor.email,
+      timestamp: new Date().toISOString(),
+    };
     const updated = await mutateCollection('auditLogs', (current) => {
-      const next = [item, ...current];
+      const next = [stamped, ...current];
       return next.slice(0, 1000); // Keep latest 1000 log entries
     });
-    const created = updated.find((l: any) => l.id === item.id);
+    const created = updated.find((l: any) => l.id === stamped.id);
     return NextResponse.json(created, { status: 201 });
   } catch (err: any) {
     return apiError(err, 'auditlogs-api-post', 400);

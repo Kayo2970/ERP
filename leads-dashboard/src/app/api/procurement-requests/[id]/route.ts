@@ -12,6 +12,41 @@ function summarizeItems(items: any[]): string {
   return summary.length > 200 ? `${summary.slice(0, 197)}...` : summary;
 }
 
+function procurementTaskScore(t: any): number {
+  let score = 0;
+  if (t.status === 'Completed') score += 100;
+  else if (t.status && t.status !== 'Assigned' && t.status !== 'Pending') score += 50;
+  if (t.notes || t.comments || t.completionNotes || t.submission || t.briefNotes) score += 20;
+  if (t.decidedAt || t.updatedAt) score += 10;
+  if (t.procurementId) score += 1;
+  return score;
+}
+
+function deduplicateProcurementTasks(tasks: any[]): any[] {
+  const byProcId = new Map<string, any[]>();
+  const others: any[] = [];
+  for (const t of tasks || []) {
+    const pid = t.procurementId || (typeof t.id === 'string' && t.id.startsWith('task_procurement_') ? t.id.slice('task_procurement_'.length) : '');
+    if (pid && (t.isProcurement || t.workflowType === 'procurement' || t.id?.startsWith('task_procurement_'))) {
+      const list = byProcId.get(pid) || [];
+      list.push(t);
+      byProcId.set(pid, list);
+    } else {
+      others.push(t);
+    }
+  }
+  const kept: any[] = [];
+  for (const list of byProcId.values()) {
+    if (list.length === 1) {
+      kept.push(list[0]);
+    } else {
+      list.sort((a, b) => procurementTaskScore(b) - procurementTaskScore(a));
+      kept.push(list[0]);
+    }
+  }
+  return [...others, ...kept];
+}
+
 export async function PATCH(
   request: Request,
   { params }: { params: Promise<{ id: string }> }
@@ -24,15 +59,26 @@ export async function PATCH(
     const settings = await getAccessLevelSettingsServer();
     const existingRequests = await readCollection<any>('procurementRequests');
     const existing = existingRequests.find((r: any) => r.id === id);
-    const isOwner = !!existing && (actor.id === existing.requesterId || (existing.requesterEmail && actor.email === existing.requesterEmail));
+    if (!existing) {
+      return NextResponse.json({ error: 'Procurement request not found.' }, { status: 404 });
+    }
+    const isOwner = actor.id === existing.requesterId || (existing.requesterEmail && actor.email && actor.email.toLowerCase() === existing.requesterEmail.toLowerCase());
     const isDecision = body.status === 'Approved' || body.status === 'Rejected' || body.status === 'Completed';
-    const isOverride = await isRequesterOverrideApprover({ id: existing?.requesterId, email: existing?.requesterEmail, name: existing?.requesterName }, actor);
+    const isOverride = await isRequesterOverrideApprover({ id: existing.requesterId, email: existing.requesterEmail, name: existing.requesterName }, actor);
     const canDecide = canDecideProcurementRequest(actor, settings) || isOverride;
 
     if (isDecision) {
       requirePermission(canDecide, 'Only the Centre Head or Advisor can decide or complete a procurement request.');
     } else if (!isOwner && !canDecide) {
       throw new ForbiddenError("You don't have permission to edit this procurement request.");
+    }
+
+    // Post-approval lock: a requester cannot modify items/details after the request is Approved or Completed.
+    if ((existing.status === 'Approved' || existing.status === 'Completed') && !canDecide) {
+      const lockedFields = ['items', 'eventId', 'eventName', 'taskId', 'taskTitle', 'justification'];
+      if (lockedFields.some((k) => k in body && JSON.stringify(body[k]) !== JSON.stringify(existing[k]))) {
+        return NextResponse.json({ error: 'Items cannot be changed after the procurement request has been approved.' }, { status: 403 });
+      }
     }
 
     let justApproved = false;
@@ -113,14 +159,19 @@ export async function PATCH(
             briefDescription,
           };
 
+          let keptTaskId = taskId;
           await mutateCollection('tasks', (current) => {
-            const idx = current.findIndex((t: any) => t.id === taskId);
-            if (idx >= 0) return current;
-            return [procurementTask, ...current];
+            const deduped = deduplicateProcurementTasks(current || []);
+            const existingTask = deduped.find((t: any) => t.id === taskId || t.procurementId === id);
+            if (existingTask) {
+              keptTaskId = existingTask.id;
+              return deduped;
+            }
+            return [procurementTask, ...deduped];
           });
 
           const withTask = await mutateCollection('procurementRequests', (current) =>
-            (current || []).map((r: any) => (r.id === id ? { ...r, procurementTaskId: taskId } : r))
+            (current || []).map((r: any) => (r.id === id ? { ...r, procurementTaskId: keptTaskId } : r))
           );
           mergedRecord = withTask.find((r: any) => r.id === id) || mergedRecord;
 

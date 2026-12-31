@@ -29,21 +29,35 @@ export async function PATCH(
       String(existing.memberEmail).toLowerCase() === String(actor.email).toLowerCase()
     );
 
+    // Nobody can change their own approved amount or status, even with a direct request.
+    const changesStatus = 'status' in updates && updates.status !== existing?.status;
+    const changesApprovedAmount = 'approvedAmount' in updates && updates.approvedAmount !== existing?.approvedAmount;
+    const changesApprovalFlags =
+      ('centreHeadVerified' in updates && updates.centreHeadVerified !== existing?.centreHeadVerified) ||
+      ('firstPassReviewer' in updates && updates.firstPassReviewer !== existing?.firstPassReviewer) ||
+      ('finalApprover' in updates && updates.finalApprover !== existing?.finalApprover);
+    if (isClaimant && (changesStatus || changesApprovedAmount || changesApprovalFlags)) {
+      return NextResponse.json(
+        { error: 'You cannot change the status or approved amount of your own reimbursement claim.' },
+        { status: 403 }
+      );
+    }
+
     // Figure out which stage this PATCH is actioning from the body shape —
     // see updateReimbursementStatus()/verifyReimbursementByCentreHead() in
     // local-data.ts, the only two client write paths that hit this route.
     const isCentreHeadVerifyAction = updates.status === 'Verified by Centre Head' || updates.centreHeadVerified === true;
-    const isFinanceDecision = updates.status === 'Approved' || (updates.status === 'Denied' && !!updates.finalApprover);
-    const isFirstPassReject = updates.status === 'Denied' && !!updates.firstPassReviewer && !updates.finalApprover;
+    const isFinanceApprove = updates.status === 'Approved';
+    const isRejectAction = updates.status === 'Denied';
 
     let allowed = false;
-    if (isCentreHeadVerifyAction || isFirstPassReject) {
+    if (isCentreHeadVerifyAction || isRejectAction) {
       allowed = allowed || canApproveAsSectorHead(actor, settings) || canVerifyReimbursementCentreHead(actor, settings);
     }
-    if (isFinanceDecision) {
+    if (isFinanceApprove || isRejectAction) {
       allowed = allowed || canApproveAsFinanceHead(actor, settings, existing);
     }
-    if (!isCentreHeadVerifyAction && !isFinanceDecision && !isFirstPassReject) {
+    if (!isCentreHeadVerifyAction && !isFinanceApprove && !isRejectAction) {
       // No recognized stage transition (e.g. a minor field edit) — allow the
       // claimant editing their own claim, or anyone who could act on it at
       // any stage, but not an unrelated member.

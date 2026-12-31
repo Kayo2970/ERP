@@ -62,7 +62,9 @@ export async function POST(request: Request) {
       return NextResponse.json({
         success: true,
         ...result,
-        message: `Flushed batch "${batchName.trim()}": ${result.sent} sent, ${result.failed} failed`,
+        message: result.started
+          ? `Sending ${result.count} email(s) in batch "${batchName.trim()}" in the background (paced gap enforced).`
+          : `No queued emails found in batch "${batchName.trim()}".`,
       });
     }
 

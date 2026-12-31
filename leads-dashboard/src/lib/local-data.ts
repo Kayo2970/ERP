@@ -1457,6 +1457,7 @@ export interface GroupPolicy {
   targetDivisions: MemberDivision[];
   targetTiers: number[];
   targetDesignationKeyword?: string; // substring match against Member.role, case-insensitive
+  targetDesignationExact?: boolean;
   targetMemberIds: string[]; // explicit individual overrides
   enabled: boolean;
   // If set, the policy stops granting anything once this ISO timestamp passes —
@@ -1481,7 +1482,7 @@ export interface GroupPolicy {
   // member's tier/role would otherwise allow — the Super User's "cannot edit
   // in view" lever). Absent = inherit that module's built-in default
   // entirely, so nothing regresses for any policy saved before this existed.
-  moduleAccess?: Partial<Record<ModuleAccessKey, { view?: 'OWN' | 'ALL'; edit?: 'OWN' | 'ALL' | 'NONE' }>>;
+  moduleAccess?: Partial<Record<ModuleAccessKey, { view?: 'OWN' | 'ALL' | 'NONE'; edit?: 'OWN' | 'ALL' | 'NONE' }>>;
   // If set, any capability this policy grants only takes effect once a designated
   // approver signs off — the grantee's action lands in a pending state instead of
   // applying immediately. See permissions.ts's getApprovalRequirement().
@@ -1493,11 +1494,6 @@ export interface GroupPolicy {
   createdAt: string;
   updatedAt?: string;
 }
-
-// Shared default password ("Kayo29") every seeded account starts with, scrypt-hashed —
-// members should change this from Settings once they can log in. Precomputed once via
-// password.ts's hashPassword('Kayo29') rather than computed at import time.
-const DEFAULT_PASSWORD_HASH = '039e521fbfd304a0a97bf0ad345fa30c:fabe61e51b9670355e96fa18763974f718215fdff2533c42e3da9fb81bd21f62780271331c4c3fa2f1a10cf452a180b13b45d2aa41604ed02620cb7bf8af2135';
 
 // Real organization roster starts empty — created dynamically via Setup Wizard and Directory
 const initialMembersRaw: Member[] = [];
@@ -1732,6 +1728,7 @@ function hydrateIfStale(key: string, serverArray: unknown, requestStartedAt: num
  */
 let syncInFlight: Promise<boolean> | null = null;
 let hasSyncedOnce = false;
+let lastSyncEtag: string | null = null;
 
 export function syncWithServer(): Promise<boolean> {
   if (typeof window === 'undefined') return Promise.resolve(false);
@@ -1751,8 +1748,16 @@ async function doSyncWithServer(): Promise<boolean> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20000);
   try {
-    const res = await fetch('/api/data', { cache: 'no-store', headers: authHeaders(), signal: controller.signal });
+    const headers: Record<string, string> = { ...authHeaders() };
+    if (lastSyncEtag && hasSyncedOnce) {
+      headers['If-None-Match'] = `"${lastSyncEtag}"`;
+    }
+    const res = await fetch('/api/data', { cache: 'no-store', headers, signal: controller.signal });
+    if (res.status === 304) {
+      return true;
+    }
     if (res.status === 401 && getSessionToken()) {
+      lastSyncEtag = null;
       // The server no longer recognises this session (signed out elsewhere, password reset by an admin, terminated...).
       // Tell the app shell so it can send the person back to the login page instead of showing stale data forever.
       window.dispatchEvent(new Event('leads-session-expired'));
@@ -1761,6 +1766,10 @@ async function doSyncWithServer(): Promise<boolean> {
     if (!res.ok) return false;
     const data = await res.json();
     if (data && typeof data === 'object') {
+      if (data.notModified === true) return true;
+      const headerEtag = res.headers.get('etag');
+      const nextEtag = (headerEtag || data.etag || '').replace(/^W\//i, '').replace(/^"|"$/g, '').trim();
+      if (nextEtag) lastSyncEtag = nextEtag;
       const hydrated = [
         hydrateIfStale('leads_members', data.members, requestStartedAt),
         hydrateIfStale('leads_events', data.events, requestStartedAt),
@@ -5425,8 +5434,22 @@ export function updateRating(id: string, updates: Partial<RatingItem>, actorName
   // client-only sample rating that was never POSTed) creates a complete record.
   serverPatch('/api/ratings', id, ratings[idx]);
 
-  if (ratings[idx].taskId && updates.overallScore !== undefined) {
-    recomputeTaskAggregateScore(ratings[idx].taskId, ratings[idx].targetId, actorName);
+  if (ratings[idx].taskId) {
+    const task = getTasks().find(t => t.id === ratings[idx].taskId);
+    const isTeamPlaceholder =
+      !!ratings[idx].isGroupPlaceholder &&
+      !!task &&
+      (task.assigneeType === 'committee' || !!task.eventCommitteeId || task.assigneeType === 'group');
+    if (isTeamPlaceholder && task) {
+      if (task.assigneeType === 'committee' || task.eventCommitteeId) {
+        propagateCommitteeRating(task, ratings[idx]);
+      } else if (task.assigneeType === 'group') {
+        propagateGroupRating(task, ratings[idx]);
+      }
+    }
+    if (updates.overallScore !== undefined) {
+      recomputeTaskAggregateScore(ratings[idx].taskId, ratings[idx].targetId, actorName);
+    }
   }
 
   logAuditEvent('RATING_UPDATED', actorName, `Updated evaluation scorecard for ${ratings[idx].targetName}`);
@@ -5679,9 +5702,9 @@ export function updateReimbursementStatus(
   claim.decidedAt = new Date().toISOString().split('T')[0];
 
   if (reviewerInfo) {
-    const effectiveStage = reviewerInfo.tier !== undefined
-      ? (reviewerInfo.tier <= 3 ? 'final' : 'firstPass')
-      : (reviewerInfo.stage || 'final');
+    const effectiveStage =
+      reviewerInfo.stage ||
+      (reviewerInfo.tier !== undefined ? (reviewerInfo.tier <= 3 ? 'final' : 'firstPass') : 'final');
 
     if (effectiveStage === 'firstPass') {
       claim.firstPassReviewer = reviewerInfo.name;
@@ -7698,9 +7721,13 @@ export function updateGroupPolicy(id: string, updates: Partial<GroupPolicy>, act
   const idx = current.findIndex(p => p.id === id);
   if (idx === -1) return null;
 
-  current[idx] = { ...current[idx], ...updates, updatedAt: new Date().toISOString() };
+  const next: Record<string, any> = { ...current[idx], ...updates, updatedAt: new Date().toISOString() };
+  for (const [k, v] of Object.entries(next)) {
+    if (v === null) delete next[k];
+  }
+  current[idx] = next as GroupPolicy;
   saveGroupPolicies(current);
-  serverPatch('/api/group-policies', id, current[idx]);
+  serverPatch('/api/group-policies', id, { ...current[idx], ...updates });
   logAuditEvent('GROUP_POLICY_UPDATED', actorName, `Updated group policy tag "${current[idx].name}" [${current[idx].tag}]`);
   return current[idx];
 }

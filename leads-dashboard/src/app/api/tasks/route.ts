@@ -5,6 +5,31 @@ import { fanOutAutoApproval, resolveCustomApprovalPanel } from '@/lib/approval-s
 import { requireSession } from '@/lib/session';
 import { apiError } from '@/lib/api-error';
 import { gateTaskAction, taskEditKeys, holdEditForApproval, stampPendingCreate, isSystemTask, isPendingState } from '@/lib/approval-gate';
+import {
+  getAccessLevelSettingsServer,
+  canCreateTask,
+  canEditTask,
+  canViewAllTaskDeadlines,
+  canApprovePendingTask,
+  isModuleBlocked,
+  isModuleViewOnly,
+  moduleViewOverride,
+  isCentreHead,
+  isBaseLeadership,
+  isAdvisor,
+  isFaculty,
+  isCoreCommitteeTier,
+  isAdvisoryBoard,
+  isPresident,
+  isVicePresident,
+  isChiefCoordinator,
+  isHeadOfEvents,
+  isEventsHeadGgCampus,
+  isEventsHeadRtcCampus,
+  isTaskAssignee,
+  isSocialMediaPostTask,
+  isSocialMediaHeadOrSrHead,
+} from '@/lib/permissions-server';
 
 const PENDING_APPROVAL_MESSAGE: Record<string, string> = {
   pending_create: 'This task needs sign-off from the Centre Head, Advisor, or GG Campus Events Head before it is allotted.',
@@ -13,9 +38,57 @@ const PENDING_APPROVAL_MESSAGE: Record<string, string> = {
 
 export async function GET(request: Request) {
   try {
-    await requireSession(request);
-    const items = await readCollection('tasks');
-    return NextResponse.json(items);
+    const actor = await requireSession(request);
+    const settings = await getAccessLevelSettingsServer();
+    if (isModuleBlocked(actor, 'TASKS')) return NextResponse.json([]);
+
+    const items = await readCollection<any>('tasks');
+    if (actor.tier === 1) return NextResponse.json(items);
+
+    const viewOverride = moduleViewOverride(actor, 'TASKS');
+    const canSeeAll =
+      viewOverride !== 'OWN' &&
+      (canViewAllTaskDeadlines(actor, settings) ||
+        isFaculty(actor) ||
+        isCoreCommitteeTier(actor, settings) ||
+        isAdvisoryBoard(actor) ||
+        isAdvisor(actor) ||
+        isPresident(actor) ||
+        isVicePresident(actor) ||
+        isChiefCoordinator(actor));
+
+    const actorEmailLower = actor.email ? actor.email.toLowerCase() : '';
+    const visible: any[] = [];
+    for (const t of items) {
+      const isPendingOrRejected =
+        t.approvalStatus === 'pending_create' ||
+        t.approvalStatus === 'pending_edit' ||
+        t.approvalStatus === 'rejected';
+      const isSubmitter =
+        (actorEmailLower && t.submittedByEmail && String(t.submittedByEmail).toLowerCase() === actorEmailLower) ||
+        (actor.name && t.creatorName === actor.name);
+
+      if (isPendingOrRejected) {
+        if (isSubmitter || canApprovePendingTask(t, actor, settings)) {
+          visible.push(t);
+        }
+        continue;
+      }
+
+      if (canSeeAll) {
+        visible.push(t);
+        continue;
+      }
+
+      if (
+        isSubmitter ||
+        (isSocialMediaPostTask(t) && isSocialMediaHeadOrSrHead(actor)) ||
+        (await isTaskAssignee(t, actor))
+      ) {
+        visible.push(t);
+      }
+    }
+    return NextResponse.json(visible);
   } catch (err: any) {
     return apiError(err, 'tasks-api-get', 500);
   }
@@ -23,25 +96,52 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    // Route already branches into a pending-approval path (approvalStatus /
-    // approverType computed by the client) when the actor isn't fully
-    // trusted — see the fan-out block below — so the gate here is just
-    // "must be a real signed-in member," not a hard canCreateTask check.
     const actor = await requireSession(request);
+    const settings = await getAccessLevelSettingsServer();
     const item = await request.json();
     // Chain of command: decided on the server from the stored Group Policies, not from the flags the browser sent.
     const stored = (await readCollection<any>('tasks')).find((t: any) => t.id === item.id);
     if (!stored) {
       if (!isSystemTask(item)) {
+        if (actor.tier !== 1 && (isModuleViewOnly(actor, 'TASKS') || !canCreateTask(actor, settings))) {
+          return NextResponse.json({ error: "You don't have permission to create tasks." }, { status: 403 });
+        }
+        // Never trust an approvalStatus the browser put on a NEW record.
+        delete item.approvalStatus;
+        delete item.decidedBy;
+        delete item.decidedAt;
         const gate = await gateTaskAction(actor, 'CREATE');
         if (gate.requiresApproval) stampPendingCreate(item, gate, actor);
       }
     } else {
       // POST with an existing id replaces the record: it cannot decide a pending task, and content changes go through the edit gate
+      if (!isSystemTask(stored) && !isSystemTask(item)) {
+        const actorEmailLower = actor.email ? actor.email.toLowerCase() : '';
+        const isCreator =
+          (actor.name && stored.creatorName === actor.name) ||
+          (actorEmailLower && stored.submittedByEmail && String(stored.submittedByEmail).toLowerCase() === actorEmailLower);
+        const canModify =
+          actor.tier === 1 ||
+          isCentreHead(actor, settings) ||
+          isBaseLeadership(actor, settings) ||
+          isHeadOfEvents(actor) ||
+          isEventsHeadGgCampus(actor) ||
+          isEventsHeadRtcCampus(actor) ||
+          canEditTask(actor, settings) ||
+          isCreator ||
+          (isSocialMediaPostTask(stored) && isSocialMediaHeadOrSrHead(actor)) ||
+          (await isTaskAssignee(stored, actor));
+        if (actor.tier !== 1 && isModuleViewOnly(actor, 'TASKS')) {
+          return NextResponse.json({ error: 'Tasks are view-only for your account.' }, { status: 403 });
+        }
+        if (!canModify) {
+          return NextResponse.json({ error: "You don't have permission to modify this task." }, { status: 403 });
+        }
+      }
       const bookkeeping = ['approvalStatus', 'pendingChange', 'submittedBy', 'submittedByEmail', 'approverType', 'approverMemberId', 'approverPolicyTagId', 'approvalPolicyName', 'approverName', 'decidedBy', 'decidedAt', 'rejectionReason'];
       const keys = taskEditKeys(item).filter((k) => JSON.stringify(stored[k]) !== JSON.stringify(item[k]));
       for (const k of bookkeeping) { if (k in stored) item[k] = stored[k]; else delete item[k]; }
-      if (keys.length > 0 && !isPendingState(stored.approvalStatus)) {
+      if (keys.length > 0 && !isPendingState(stored.approvalStatus) && !isSystemTask(stored)) {
         const gate = await gateTaskAction(actor, 'EDIT');
         if (gate.requiresApproval) {
           const upd: Record<string, any> = {};
